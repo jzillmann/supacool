@@ -303,52 +303,70 @@ nonisolated enum SessionReferenceScannerLive {
     return accumulator.references
   }
 
+  // Pre-compiled NSRegularExpression instances (Sendable & thread-safe) so
+  // `scanText` never recompiles regexes on every transcript line.
+  private static let ticketRegex = try? NSRegularExpression(
+    pattern: #"\b([A-Z][A-Z0-9]{1,9}-\d+)\b"#
+  )
+  private static let prURLRegex = try? NSRegularExpression(
+    pattern: #"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)"#
+  )
+  private static let artifactURLRegex = try? NSRegularExpression(
+    pattern: #"https://claude\.ai/(code/)?artifact/([A-Za-z0-9-]+)"#
+  )
+
   /// Single-pass regex extraction from plain text. `allowedPrefixes` scopes
   /// ticket matches to a repo's Linear team keys (sourced from
   /// `RepositorySettings.linearTeamKeys`); an empty set matches any uppercase
   /// prefix.
   static func scanText(_ text: String, allowedPrefixes: Set<String> = []) -> [SessionReference] {
     guard !text.isEmpty else { return [] }
+    let hasDash = text.contains("-")
+    let hasGithub = text.contains("github.com/")
+    let hasClaude = text.contains("claude.ai/")
+    guard hasDash || hasGithub || hasClaude else { return [] }
+
     var seen = Set<String>()
     var results: [SessionReference] = []
+    let nsText = text as NSString
+    let fullRange = NSRange(location: 0, length: nsText.length)
 
-    // Regex literals (Swift regex builder syntax). `\b` word boundaries
-    // prevent matches being picked up inside longer identifiers.
-    // Scoped to the function so Swift 6 doesn't complain about static
-    // Regex values (Regex isn't Sendable).
-    let ticketRegex = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/
-    let prURLRegex = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/
-    let artifactURLRegex = /https:\/\/claude\.ai\/(code\/)?artifact\/([A-Za-z0-9-]+)/
-
-    for match in text.matches(of: ticketRegex) {
-      let id = String(match.output.1)
-      if !allowedPrefixes.isEmpty {
-        // Extract prefix (before the `-`) and check allowlist.
-        let prefix = id.split(separator: "-").first.map(String.init) ?? ""
-        guard allowedPrefixes.contains(prefix) else { continue }
-      }
-      let ref = SessionReference.ticket(id: id)
-      if seen.insert(ref.dedupeKey).inserted {
-        results.append(ref)
+    if hasDash, let ticketRegex {
+      for match in ticketRegex.matches(in: text, range: fullRange) {
+        let id = nsText.substring(with: match.range(at: 1))
+        if !allowedPrefixes.isEmpty {
+          let prefix = id.split(separator: "-").first.map(String.init) ?? ""
+          guard allowedPrefixes.contains(prefix) else { continue }
+        }
+        let ref = SessionReference.ticket(id: id)
+        if seen.insert(ref.dedupeKey).inserted {
+          results.append(ref)
+        }
       }
     }
 
-    for match in text.matches(of: prURLRegex) {
-      let owner = String(match.output.1)
-      let repo = SessionReference.normalizedRepositoryName(String(match.output.2))
-      guard let number = Int(match.output.3) else { continue }
-      let ref = SessionReference.pullRequest(
-        owner: owner, repo: repo, number: number, state: nil, title: nil
-      )
-      if seen.insert(ref.dedupeKey).inserted {
-        results.append(ref)
+    if hasGithub, let prURLRegex {
+      for match in prURLRegex.matches(in: text, range: fullRange) {
+        let owner = nsText.substring(with: match.range(at: 1))
+        let repo = SessionReference.normalizedRepositoryName(nsText.substring(with: match.range(at: 2)))
+        guard let number = Int(nsText.substring(with: match.range(at: 3))) else { continue }
+        let ref = SessionReference.pullRequest(
+          owner: owner, repo: repo, number: number, state: nil, title: nil
+        )
+        if seen.insert(ref.dedupeKey).inserted {
+          results.append(ref)
+        }
       }
     }
 
-    for match in text.matches(of: artifactURLRegex) {
-      let ref = SessionReference.artifact(id: String(match.output.2), isCode: match.output.1 != nil)
-      if seen.insert(ref.dedupeKey).inserted {
-        results.append(ref)
+    if hasClaude, let artifactURLRegex {
+      for match in artifactURLRegex.matches(in: text, range: fullRange) {
+        let isCode = match.range(at: 1).location != NSNotFound
+        let id = nsText.substring(with: match.range(at: 2))
+        let ref = SessionReference.artifact(id: id, isCode: isCode)
+        if seen.insert(ref.dedupeKey).inserted {
+          results.append(ref)
+        }
       }
     }
 

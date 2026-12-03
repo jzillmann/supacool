@@ -115,7 +115,6 @@ struct SupacoolApp: App {
   @State private var ghostty: GhosttyRuntime
   @State private var ghosttyShortcuts: GhosttyShortcutManager
   @State private var terminalManager: WorktreeTerminalManager
-  @State private var worktreeInfoWatcher: WorktreeInfoWatcherManager
   @State private var commandKeyObserver: CommandKeyObserver
   @State private var store: StoreOf<AppFeature>
   /// Supacool: remote-control plane — embedded MCP server exposing read-only
@@ -173,8 +172,6 @@ struct SupacoolApp: App {
     )
     Self.configureLayoutPersistence(for: terminalManager)
     _terminalManager = State(initialValue: terminalManager)
-    let worktreeInfoWatcher = WorktreeInfoWatcherManager()
-    _worktreeInfoWatcher = State(initialValue: worktreeInfoWatcher)
     let keyObserver = CommandKeyObserver()
     _commandKeyObserver = State(initialValue: keyObserver)
     let appStore = Store(
@@ -220,13 +217,15 @@ struct SupacoolApp: App {
             sessionID: sessionID, worktreeID: worktreeID)
         }
       )
+      // Supacool's Matrix Board replaced supacode's sidebar with PR Pulse,
+      // per-session PR Refresher, and RepoStatusChip, and RepositoriesFeature
+      // holds only each repo's main worktree (which board PR matching ignores).
+      // Running WorktreeInfoWatcherManager in production only burned 30–60s
+      // `git diff` + `gh api graphql` loops whose output the board never reads
+      // and invalidated ContentView/FullScreenTerminalView on every tick.
       values.worktreeInfoWatcher = WorktreeInfoWatcherClient(
-        send: { command in
-          worktreeInfoWatcher.handleCommand(command)
-        },
-        events: {
-          worktreeInfoWatcher.eventStream()
-        }
+        send: { _ in },
+        events: { AsyncStream { $0.finish() } }
       )
     }
     _store = State(initialValue: appStore)
@@ -255,16 +254,17 @@ struct SupacoolApp: App {
   /// compiled out entirely in DEBUG.
   @MainActor private static func bootstrapObservability(settings: GlobalSettings) {
     #if !DEBUG
-      if settings.crashReportsEnabled {
+      let sentryDSN = "__SENTRY_DSN__"
+      if settings.crashReportsEnabled, !sentryDSN.hasPrefix("__") {
         SentrySDK.start { options in
-          options.dsn = "__SENTRY_DSN__"
-          options.tracesSampleRate = 1.0
+          options.dsn = sentryDSN
+          options.tracesSampleRate = 0.0
           options.enableAppHangTracking = false
         }
       }
-      if settings.analyticsEnabled {
-        let posthogAPIKey = "__POSTHOG_API_KEY__"
-        let posthogHost = "__POSTHOG_HOST__"
+      let posthogAPIKey = "__POSTHOG_API_KEY__"
+      let posthogHost = "__POSTHOG_HOST__"
+      if settings.analyticsEnabled, !posthogAPIKey.hasPrefix("__"), !posthogHost.hasPrefix("__") {
         let config = PostHogConfig(apiKey: posthogAPIKey, host: posthogHost)
         config.enableSwizzling = false
         PostHogSDK.shared.setup(config)
@@ -280,6 +280,7 @@ struct SupacoolApp: App {
     // the setting retroactively restores the most recent session.
     terminalManager.saveLayoutSnapshot = { worktreeID, snapshot in
       @Shared(.layouts) var layouts: [String: TerminalLayoutSnapshot] = [:]
+      guard layouts[worktreeID] != snapshot else { return }
       $layouts.withLock { dict in
         if let snapshot {
           dict[worktreeID] = snapshot

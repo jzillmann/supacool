@@ -34,19 +34,21 @@ struct RepoStatusChip: View {
   @State private var aheadCount: Int?
   @State private var localChangeCount: Int?
   @State private var currentBranch: String?
+  @State private var cachedBaseRef: String?
   @State private var isLoading: Bool = false
   @State private var isSyncing: Bool = false
   @State private var lastOutcome: RepoSyncOutcome?
   @State private var isQuickDiffPresented: Bool = false
   @State private var isDivergeSheetPresented: Bool = false
   @State private var isCommitHistoryPresented: Bool = false
+  @Environment(\.scenePhase) private var scenePhase
 
   @Dependency(WorktreeInventoryClient.self) private var worktreeInventory
   @Dependency(GitClientDependency.self) private var gitClient
   @Dependency(RepoSyncClient.self) private var repoSync
 
-  /// Keep the chip fresh while the board/terminal is open.
-  private let refreshInterval: Duration = .seconds(8)
+  /// Keep the chip fresh while the board/terminal is active without hammering git.
+  private let refreshInterval: Duration = .seconds(20)
 
   var body: some View {
     HStack(spacing: 6) {
@@ -75,7 +77,8 @@ struct RepoStatusChip: View {
     .animation(.snappy(duration: 0.22), value: aheadCount)
     .animation(.snappy(duration: 0.22), value: behindCount)
     .animation(.snappy(duration: 0.22), value: localChangeCount)
-    .task(id: refreshID) {
+    .task(id: "\(refreshID)#\(scenePhase == .active)") {
+      guard scenePhase == .active else { return }
       await refreshLoop()
     }
     .sheet(isPresented: $isQuickDiffPresented) {
@@ -284,17 +287,30 @@ struct RepoStatusChip: View {
   }
 
   private func refreshNow() async {
-    isLoading = true
-    defer { isLoading = false }
+    let isInitialLoad = currentBranch == nil
+    if isInitialLoad {
+      isLoading = true
+    }
+    defer {
+      if isInitialLoad {
+        isLoading = false
+      }
+    }
 
     async let branchName = gitClient.branchName(worktreeURL)
 
     let baseRef: String
-    do {
-      baseRef = try await worktreeInventory.defaultBranchRef(repositoryRootURL)
-    } catch {
-      // Same fallback as WorktreeJanitorFeature.
-      baseRef = "origin/HEAD"
+    if let cachedBaseRef {
+      baseRef = cachedBaseRef
+    } else {
+      do {
+        let resolved = try await worktreeInventory.defaultBranchRef(repositoryRootURL)
+        cachedBaseRef = resolved
+        baseRef = resolved
+      } catch {
+        // Same fallback as WorktreeJanitorFeature.
+        baseRef = "origin/HEAD"
+      }
     }
 
     do {

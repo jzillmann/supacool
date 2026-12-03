@@ -146,7 +146,7 @@ struct AppFeature {
             evaluateGettingStartedEffect(state: state),
             .run { send in
               while !Task.isCancelled {
-                try? await ContinuousClock().sleep(for: .seconds(30))
+                try? await ContinuousClock().sleep(for: .seconds(300))
                 guard !Task.isCancelled else { return }
                 await send(.repositories(.refreshWorktrees))
               }

@@ -16,9 +16,9 @@ struct LogActionsReducer<Base: Reducer>: Reducer where Base.State: Equatable {
   private let logger = SupaLogger("TCA")
 
   func reduce(into state: inout Base.State, action: Base.Action) -> Effect<Base.Action> {
-    let actionLabel = debugCaseOutput(action)
-    logger.debug("Action: \(actionLabel)")
     #if DEBUG
+      let actionLabel = debugCaseOutput(action)
+      logger.debug("Action: \(actionLabel)")
       // Snapshot before/after by value so the diff can run off main.
       // Two copies of State per action sound costly, but State is a
       // value type and Swift's copy-on-write means the copies are
@@ -41,10 +41,6 @@ struct LogActionsReducer<Base: Reducer>: Reducer where Base.State: Equatable {
       SupaLogger.dispatchStateDiff(previous: previousState, next: nextState)
       return effects
     #else
-      SentrySDK.logger.info("Action: \(actionLabel)")
-      let breadcrumb = Breadcrumb(level: .debug, category: "action")
-      breadcrumb.message = actionLabel
-      SentrySDK.addBreadcrumb(breadcrumb)
       return base.reduce(into: &state, action: action)
     #endif
   }

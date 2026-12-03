@@ -85,12 +85,22 @@ extension BoardFeature {
       priorAttempts: state.autoResumeAttempts[refKey] ?? 0,
       maxAttempts: Self.autoResumeMaxAttempts
     )
-    state.$sessions.withLock { sessions in
-      for index in sessions.indices {
-        sessions[index].references = sessions[index].references.map { ref in
-          ref.dedupeKey == refKey
-            ? Self.updatingPRSnapshot(of: ref, to: snapshot)
-            : ref
+    let hasReferenceChange = state.sessions.contains { session in
+      session.references.contains { ref in
+        ref.dedupeKey == refKey && Self.updatingPRSnapshot(of: ref, to: snapshot) != ref
+      }
+    }
+    if hasReferenceChange {
+      state.$sessions.withLock { sessions in
+        for index in sessions.indices {
+          guard sessions[index].references.contains(where: { $0.dedupeKey == refKey }) else {
+            continue
+          }
+          sessions[index].references = sessions[index].references.map { ref in
+            ref.dedupeKey == refKey
+              ? Self.updatingPRSnapshot(of: ref, to: snapshot)
+              : ref
+          }
         }
       }
     }
@@ -115,9 +125,13 @@ extension BoardFeature {
     state.prPulseSnapshots = state.prPulseSnapshots.filter { current.contains($0.key) }
     state.prPulseSuccessAt = state.prPulseSuccessAt.filter { current.contains($0.key) }
     state.prPulseFailureAt = state.prPulseFailureAt.filter { current.contains($0.key) }
-    state.$prPulseIgnoredPRKeys.withLock { keys in
-      keys.removeAll { key in
-        !current.contains { PRPulseIgnoreKey.belongs(key, to: $0) }
+    if state.prPulseIgnoredPRKeys.contains(where: { key in
+      !current.contains { PRPulseIgnoreKey.belongs(key, to: $0) }
+    }) {
+      state.$prPulseIgnoredPRKeys.withLock { keys in
+        keys.removeAll { key in
+          !current.contains { PRPulseIgnoreKey.belongs(key, to: $0) }
+        }
       }
     }
     // Fetch newly registered repos right away instead of waiting up
@@ -188,9 +202,13 @@ extension BoardFeature {
           PRPulseIgnoreKey.make(repositoryID: snapshot.repositoryID, number: $0.number)
         }
       )
-      state.$prPulseIgnoredPRKeys.withLock { keys in
-        keys.removeAll {
-          PRPulseIgnoreKey.belongs($0, to: snapshot.repositoryID) && !live.contains($0)
+      if state.prPulseIgnoredPRKeys.contains(where: {
+        PRPulseIgnoreKey.belongs($0, to: snapshot.repositoryID) && !live.contains($0)
+      }) {
+        state.$prPulseIgnoredPRKeys.withLock { keys in
+          keys.removeAll {
+            PRPulseIgnoreKey.belongs($0, to: snapshot.repositoryID) && !live.contains($0)
+          }
         }
       }
     }

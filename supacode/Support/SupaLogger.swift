@@ -14,27 +14,30 @@ nonisolated struct SupaLogger: Sendable {
     #endif
   }
 
-  func debug(_ message: String) {
+  func debug(_ message: @autoclosure () -> String) {
     #if DEBUG
-      Self.dispatchPrint(category: category, message: message)
+      Self.dispatchPrint(category: category, message: message())
     #else
-      logger.notice("\(message, privacy: .public)")
+      let text = message()
+      logger.debug("\(text, privacy: .public)")
     #endif
   }
 
-  func info(_ message: String) {
+  func info(_ message: @autoclosure () -> String) {
     #if DEBUG
-      Self.dispatchPrint(category: category, message: message)
+      Self.dispatchPrint(category: category, message: message())
     #else
-      logger.notice("\(message, privacy: .public)")
+      let text = message()
+      logger.info("\(text, privacy: .public)")
     #endif
   }
 
-  func warning(_ message: String) {
+  func warning(_ message: @autoclosure () -> String) {
     #if DEBUG
-      Self.dispatchPrint(category: category, message: message)
+      Self.dispatchPrint(category: category, message: message())
     #else
-      logger.warning("\(message, privacy: .public)")
+      let text = message()
+      logger.warning("\(text, privacy: .public)")
     #endif
   }
 

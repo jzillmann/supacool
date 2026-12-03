@@ -763,13 +763,15 @@ nonisolated private func runGh(
   do {
     let executableURL = try await resolver.executableURL(shell: shell)
     do {
-      return try await shell.runLogin(executableURL, arguments, repoRoot, log: false).stdout
+      return try await shell.run(executableURL, arguments, repoRoot).stdout
     } catch {
-      guard shouldRetryGhExecution(after: error) else {
-        throw error
+      if shouldRetryGhExecution(after: error) {
+        await resolver.invalidate()
+        let refreshedURL = try await resolver.executableURL(shell: shell)
+        return try await shell.runLogin(refreshedURL, arguments, repoRoot, log: false).stdout
       }
-      await resolver.invalidate()
-      let executableURL = try await resolver.executableURL(shell: shell)
+      // Fall back to login shell only if direct execution failed for auth/env
+      // reasons (e.g. GH_TOKEN exported in ~/.zshrc).
       return try await shell.runLogin(executableURL, arguments, repoRoot, log: false).stdout
     }
   } catch let error as GithubCLIError {

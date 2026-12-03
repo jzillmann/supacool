@@ -889,9 +889,12 @@ struct BoardRootView: View {
         if store.focusedSessionID == nil {
           BoardSearchField(store: store)
         }
-        if !store.visibleSessions.isEmpty {
-          BoardVitalsChip(vitals: boardVitals)
-        }
+        LiveBoardVitalsChip(
+          store: store,
+          terminalManager: terminalManager,
+          repositories: repositories,
+          worktreeInfoByID: worktreeInfoByID
+        )
         PRPulseButton(store: store, repositories: repositories, sessionStatus: classify)
         if let footprintStore {
           FootprintChip(store: footprintStore)
@@ -1047,14 +1050,6 @@ struct BoardRootView: View {
       worktreeID: session.worktreeID,
       tabID: TerminalTabID(rawValue: session.id)
     )
-  }
-
-  /// Live session tally for the toolbar's `BoardVitalsChip`, computed over
-  /// the same repo-filtered set the board renders so the counts always
-  /// match the sections on screen. Reads live busy state through
-  /// `classify`, so `@Observable` terminal changes refresh it.
-  private var boardVitals: BoardVitals {
-    BoardVitals.tally(sessions: store.visibleSessions, classify: classify)
   }
 
   /// Status derivation lives in `BoardSessionClassifier` (shared with the
@@ -1375,5 +1370,32 @@ private struct PinnedExternalOverrideReconciler: ViewModifier {
       return nil
     }
     return pullRequest
+  }
+}
+
+/// Isolated toolbar host for `BoardVitalsChip`. Keeps `BoardRootView.body`
+/// from subscribing to every visible session's live busy/awaiting state while
+/// the user is inside a full-screen terminal.
+private struct LiveBoardVitalsChip: View {
+  let store: StoreOf<BoardFeature>
+  let terminalManager: WorktreeTerminalManager
+  let repositories: IdentifiedArrayOf<Repository>
+  let worktreeInfoByID: [Worktree.ID: WorktreeInfoEntry]
+
+  var body: some View {
+    let visible = store.visibleSessions
+    if !visible.isEmpty {
+      let classifier = BoardSessionClassifier(
+        terminalManager: terminalManager,
+        prReferenceSnapshots: store.state.prReferenceSnapshots,
+        reinitializingSessionIDs: store.reinitializingSessionIDs,
+        repositories: repositories,
+        worktreeInfoByID: worktreeInfoByID,
+        allSessions: store.sessions
+      )
+      BoardVitalsChip(
+        vitals: BoardVitals.tally(sessions: visible, classify: classifier.classify)
+      )
+    }
   }
 }

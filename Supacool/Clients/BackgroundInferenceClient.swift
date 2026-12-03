@@ -193,27 +193,36 @@ private nonisolated enum BackgroundInferenceLive {
     return url
   }
 
-  /// Resolves the absolute path to the `claude` binary: `which claude` in a
-  /// login shell first, then the well-known install locations. The fallback
-  /// matters because `zsh -l -c` is non-interactive and skips `.zshrc` —
-  /// where the native installer's `~/.local/bin` usually lands on PATH — so
-  /// `which` alone failed every session title for weeks.
+  private actor ClaudePathCache {
+    static let shared = ClaudePathCache()
+    private var cached: URL?
+
+    func get() -> URL? { cached }
+    func set(_ url: URL) { cached = url }
+  }
+
+  /// Resolves the absolute path to the `claude` binary, cached for the process
+  /// lifetime. Checks well-known install locations first to avoid spawning a
+  /// login shell (`zsh -l -c which claude`) on every background inference call.
   private static func resolveClaudePath() async throws -> URL {
-    do {
-      return try await whichClaude()
-    } catch {
-      let home = FileManager.default.homeDirectoryForCurrentUser.path
-      let candidates = [
-        "\(home)/.local/bin/claude",
-        "\(home)/.claude/local/claude",
-        "/opt/homebrew/bin/claude",
-        "/usr/local/bin/claude",
-      ]
-      guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-        throw error
-      }
-      return URL(fileURLWithPath: path)
+    if let cached = await ClaudePathCache.shared.get() {
+      return cached
     }
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let candidates = [
+      "\(home)/.local/bin/claude",
+      "\(home)/.claude/local/claude",
+      "/opt/homebrew/bin/claude",
+      "/usr/local/bin/claude",
+    ]
+    if let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+      let url = URL(fileURLWithPath: path)
+      await ClaudePathCache.shared.set(url)
+      return url
+    }
+    let url = try await whichClaude()
+    await ClaudePathCache.shared.set(url)
+    return url
   }
 
   private static func whichClaude() async throws -> URL {

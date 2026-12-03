@@ -90,29 +90,47 @@ nonisolated enum SessionDirectoryStore {
   /// the folders of sessions no longer present. The removed sessions are
   /// reported to `recordRemovals` **before** their folders are deleted, so a
   /// caller can back them up crash-safely. Never throws.
+  ///
+  /// When `previousByID` is provided, sessions equal to their last-saved
+  /// value are skipped without re-encoding or reading their file from disk,
+  /// and only dropped folders are decoded for `recordRemovals`.
   static func save(
     _ sessions: [AgentSession],
     to directory: URL,
+    previousByID: [UUID: AgentSession]? = nil,
     recordRemovals: ([AgentSession]) -> Void = { _ in }
   ) {
     let fileManager = FileManager.default
     try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
-    let onDisk = Dictionary(
-      loadWithTimestamps(from: directory).map { ($0.session.id.uuidString, $0.session) },
-      uniquingKeysWith: { first, _ in first }
-    )
     let keepIDs = Set(sessions.map(\.id.uuidString))
 
-    // Record + remove sessions dropped from the board. Record first so a
-    // crash mid-delete still leaves them recoverable.
-    let removed = onDisk.filter { !keepIDs.contains($0.key) }.map(\.value)
-    if !removed.isEmpty {
-      recordRemovals(removed)
-      for id in removed.map(\.id.uuidString) {
-        try? fileManager.removeItem(
-          at: directory.appending(path: id, directoryHint: .isDirectory)
-        )
+    // Only read & decode folders that are actually being dropped, rather than
+    // decoding every kept session on disk on every save.
+    let existingFolders =
+      (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+    var droppedFolders: [URL] = []
+    for folder in existingFolders where !keepIDs.contains(folder.lastPathComponent) {
+      droppedFolders.append(folder)
+    }
+
+    if !droppedFolders.isEmpty {
+      let decoder = makeDecoder()
+      var removed: [AgentSession] = []
+      var foldersToDelete: [URL] = []
+      for folder in droppedFolders {
+        let file = folder.appending(path: sessionFileName, directoryHint: .notDirectory)
+        guard let data = try? Data(contentsOf: file),
+          let session = try? decoder.decode(AgentSession.self, from: data)
+        else { continue }
+        removed.append(session)
+        foldersToDelete.append(folder)
+      }
+      if !removed.isEmpty {
+        recordRemovals(removed)
+        for folder in foldersToDelete {
+          try? fileManager.removeItem(at: folder)
+        }
       }
     }
 
@@ -120,6 +138,7 @@ nonisolated enum SessionDirectoryStore {
     // so its mtime (and therefore its position in the ordering) is stable.
     let encoder = makeEncoder()
     for session in sessions {
+      if let previous = previousByID?[session.id], previous == session { continue }
       guard let data = try? encoder.encode(session) else { continue }
       let file = sessionFile(for: session.id, in: directory)
       if let current = try? Data(contentsOf: file), current == data { continue }

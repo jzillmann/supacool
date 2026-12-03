@@ -97,4 +97,28 @@ import Testing
 
     #expect(SessionDirectoryStore.load(from: dir).map(\.id) == [good.id])
   }
+
+  @Test func previousByIDSkipsUnchangedSessionsAndWritesChangedOnes() throws {
+    let dir = tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+    let sessionA = makeSession("a")
+    var sessionB = makeSession("b")
+    SessionDirectoryStore.save([sessionA, sessionB], to: dir)
+
+    let pinnedTime = Date(timeIntervalSince1970: 1_000_000)
+    setMtime(pinnedTime, sessionA, in: dir)
+    setMtime(pinnedTime, sessionB, in: dir)
+
+    let previousByID = [sessionA.id: sessionA, sessionB.id: sessionB]
+    sessionB.displayName = "b-updated"
+    SessionDirectoryStore.save([sessionA, sessionB], to: dir, previousByID: previousByID)
+
+    let mtimeA = try sessionFile(sessionA, in: dir)
+      .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    let mtimeB = try sessionFile(sessionB, in: dir)
+      .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    #expect(mtimeA == pinnedTime)
+    #expect(mtimeB != pinnedTime)
+    let loaded = Dictionary(uniqueKeysWithValues: SessionDirectoryStore.load(from: dir).map { ($0.id, $0) })
+    #expect(loaded[sessionB.id]?.displayName == "b-updated")
+  }
 }

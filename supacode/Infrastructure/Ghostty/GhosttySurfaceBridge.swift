@@ -288,27 +288,34 @@ final class GhosttySurfaceBridge {
     switch action.tag {
     case GHOSTTY_ACTION_SET_TITLE:
       if let title = string(from: action.action.set_title.title) {
-        state.title = title
-        onTitleChange?(title)
-        if let surfaceView {
-          NSAccessibility.post(element: surfaceView, notification: .titleChanged)
+        if state.title != title {
+          state.title = title
+          onTitleChange?(title)
+          if let surfaceView, surfaceView.window != nil {
+            NSAccessibility.post(element: surfaceView, notification: .titleChanged)
+          }
         }
       }
       return true
 
     case GHOSTTY_ACTION_PROMPT_TITLE:
-      state.promptTitle = action.action.prompt_title
+      if state.promptTitle != action.action.prompt_title {
+        state.promptTitle = action.action.prompt_title
+      }
       return true
 
     case GHOSTTY_ACTION_PWD:
-      state.pwd = string(from: action.action.pwd.pwd)
-      if let surfaceView {
-        NSAccessibility.post(element: surfaceView, notification: .valueChanged)
-        // VoiceOver does not reliably re-read the label on `.valueChanged` alone.
-        // If the surface view's label falls back to PWD, post `.titleChanged` to trigger re-announcement.
-        let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if title.isEmpty {
-          NSAccessibility.post(element: surfaceView, notification: .titleChanged)
+      let newPwd = string(from: action.action.pwd.pwd)
+      if state.pwd != newPwd {
+        state.pwd = newPwd
+        if let surfaceView, surfaceView.window != nil {
+          NSAccessibility.post(element: surfaceView, notification: .valueChanged)
+          // VoiceOver does not reliably re-read the label on `.valueChanged` alone.
+          // If the surface view's label falls back to PWD, post `.titleChanged` to trigger re-announcement.
+          let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          if title.isEmpty {
+            NSAccessibility.post(element: surfaceView, notification: .titleChanged)
+          }
         }
       }
       return true
@@ -488,18 +495,25 @@ final class GhosttySurfaceBridge {
   private func handleMouseAndLink(_ action: ghostty_action_s) -> Bool {
     switch action.tag {
     case GHOSTTY_ACTION_MOUSE_SHAPE:
-      state.mouseShape = action.action.mouse_shape
+      if state.mouseShape != action.action.mouse_shape {
+        state.mouseShape = action.action.mouse_shape
+      }
       surfaceView?.setMouseShape(action.action.mouse_shape)
       return true
 
     case GHOSTTY_ACTION_MOUSE_VISIBILITY:
-      state.mouseVisibility = action.action.mouse_visibility
+      if state.mouseVisibility != action.action.mouse_visibility {
+        state.mouseVisibility = action.action.mouse_visibility
+      }
       surfaceView?.setMouseVisibility(action.action.mouse_visibility == GHOSTTY_MOUSE_VISIBLE)
       return true
 
     case GHOSTTY_ACTION_MOUSE_OVER_LINK:
       let link = action.action.mouse_over_link
-      state.mouseOverLink = string(from: link.url, length: link.len)
+      let url = string(from: link.url, length: link.len)
+      if state.mouseOverLink != url {
+        state.mouseOverLink = url
+      }
       return true
 
     case GHOSTTY_ACTION_RENDERER_HEALTH:

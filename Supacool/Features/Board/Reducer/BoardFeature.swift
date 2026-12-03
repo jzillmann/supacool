@@ -1705,6 +1705,9 @@ struct BoardFeature {
         return .none
 
       case .markSessionCompletedOnce(let id):
+        guard let preIndex = state.sessions.firstIndex(where: { $0.id == id }),
+          !state.sessions[preIndex].hasCompletedAtLeastOnce
+        else { return .none }
         state.$sessions.withLock { sessions in
           guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
           guard !sessions[index].hasCompletedAtLeastOnce else { return }
@@ -1738,19 +1741,24 @@ struct BoardFeature {
         return .none
 
       case .updateSessionBusyState(let id, let terminalID, let busy):
-        state.$sessions.withLock { sessions in
-          guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
-          guard let terminal = sessions[index].terminal(id: terminalID),
-            terminal.lastKnownBusy != busy
-          else { return }
-          sessions[index].updateTerminal(id: terminalID) {
-            $0.lastKnownBusy = busy
-            $0.lastBusyTransitionAt = Date()
-            $0.lastActivityAt = Date()
+        if let preIndex = state.sessions.firstIndex(where: { $0.id == id }),
+          let preTerminal = state.sessions[preIndex].terminal(id: terminalID),
+          preTerminal.lastKnownBusy != busy
+        {
+          state.$sessions.withLock { sessions in
+            guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+            guard let terminal = sessions[index].terminal(id: terminalID),
+              terminal.lastKnownBusy != busy
+            else { return }
+            sessions[index].updateTerminal(id: terminalID) {
+              $0.lastKnownBusy = busy
+              $0.lastBusyTransitionAt = Date()
+              $0.lastActivityAt = Date()
+            }
+            // Hook gave us a definitive signal — drop the user's override
+            // so auto-classification takes over again.
+            sessions[index].manualStatusOverride = nil
           }
-          // Hook gave us a definitive signal — drop the user's override
-          // so auto-classification takes over again.
-          sessions[index].manualStatusOverride = nil
         }
         // Fast-path auto-dismiss: busy=true means the PTY is live and the
         // agent is actually running.

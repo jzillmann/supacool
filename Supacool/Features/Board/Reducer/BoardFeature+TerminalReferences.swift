@@ -14,9 +14,10 @@ extension BoardFeature {
   nonisolated static let terminalTicketBatchLimit = 50
 
   /// Everything the catalog is built from. Compared on every action, so it
-  /// stays cheap: unchanged arrays and dictionaries compare by identity.
+  /// stays cheap and ignores non-reference session mutations (busy state,
+  /// `lastActivityAt`, notes, display name, etc.).
   nonisolated struct TerminalReferenceInputs: Equatable {
-    var sessions: [AgentSession]
+    var sessionReferences: [[SessionReference]]
     var prReferenceSnapshots: [String: PullRequestSnapshot]
     var prPulseSnapshots: [String: RepoPullRequestSnapshot]
     var terminalTicketIssues: [String: LinearIssue]
@@ -97,7 +98,7 @@ extension BoardFeature {
 extension BoardFeature.State {
   var terminalReferenceInputs: BoardFeature.TerminalReferenceInputs {
     BoardFeature.TerminalReferenceInputs(
-      sessions: sessions,
+      sessionReferences: sessions.map(\.references),
       prReferenceSnapshots: prReferenceSnapshots,
       prPulseSnapshots: prPulseSnapshots,
       terminalTicketIssues: terminalTicketIssues

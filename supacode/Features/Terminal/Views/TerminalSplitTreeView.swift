@@ -363,17 +363,24 @@ struct TerminalSplitTreeAXContainer: NSViewRepresentable {
   }
 
   func updateNSView(_ nsView: TerminalSplitAXContainerView, context: Context) {
+    let panes = tree.visibleLeaves()
     nsView.update(
-      rootView: AnyView(
-        TerminalSplitTreeView(
-          tree: tree,
-          activeSurfaceID: activeSurfaceID,
-          unfocusedSplitOverlay: unfocusedSplitOverlay,
-          paneBadge: paneBadge,
-          action: action
+      tree: tree,
+      activeSurfaceID: activeSurfaceID,
+      unfocusedSplitOverlay: unfocusedSplitOverlay,
+      hasPaneBadge: paneBadge != nil,
+      rootView: {
+        AnyView(
+          TerminalSplitTreeView(
+            tree: tree,
+            activeSurfaceID: activeSurfaceID,
+            unfocusedSplitOverlay: unfocusedSplitOverlay,
+            paneBadge: paneBadge,
+            action: action
+          )
         )
-      ),
-      panes: tree.visibleLeaves()
+      },
+      panes: panes
     )
   }
 }
@@ -384,12 +391,37 @@ final class TerminalSplitAXContainerView: NSView {
   private var panes: [GhosttySurfaceView] = []
   private var panesLabel: String = "Terminal split: 0 panes"
   private var lastPaneIDs: [UUID] = []
+  private var lastTreeRoot: SplitTree<GhosttySurfaceView>.Node?
+  private var lastTreeZoomed: SplitTree<GhosttySurfaceView>.Node?
+  private var lastActiveSurfaceID: UUID?
+  private var lastOverlayOpacity: Double?
+  private var lastOverlayHasFill: Bool?
 
-  func update(rootView: AnyView, panes: [GhosttySurfaceView]) {
+  func update(
+    tree: SplitTree<GhosttySurfaceView>,
+    activeSurfaceID: UUID?,
+    unfocusedSplitOverlay: (fill: Color?, opacity: Double),
+    hasPaneBadge: Bool,
+    rootView: () -> AnyView,
+    panes: [GhosttySurfaceView]
+  ) {
+    let overlayHasFill = unfocusedSplitOverlay.fill != nil
+    let structureChanged =
+      lastTreeRoot != tree.root
+      || lastTreeZoomed != tree.zoomed
+      || lastActiveSurfaceID != activeSurfaceID
+      || lastOverlayOpacity != unfocusedSplitOverlay.opacity
+      || lastOverlayHasFill != overlayHasFill
     if let hostingView {
-      hostingView.rootView = rootView
+      // Only replace the type-erased `AnyView` root when the split tree,
+      // active surface, overlay config, or per-pane badge closure actually
+      // requires a refresh — avoids tearing through the nested SwiftUI tree
+      // on unrelated parent re-renders.
+      if structureChanged || hasPaneBadge {
+        hostingView.rootView = rootView()
+      }
     } else {
-      let hostingView = NSHostingView(rootView: rootView)
+      let hostingView = NSHostingView(rootView: rootView())
       hostingView.translatesAutoresizingMaskIntoConstraints = false
       addSubview(hostingView)
       NSLayoutConstraint.activate([
@@ -400,18 +432,23 @@ final class TerminalSplitAXContainerView: NSView {
       ])
       self.hostingView = hostingView
     }
+    lastTreeRoot = tree.root
+    lastTreeZoomed = tree.zoomed
+    lastActiveSurfaceID = activeSurfaceID
+    lastOverlayOpacity = unfocusedSplitOverlay.opacity
+    lastOverlayHasFill = overlayHasFill
 
     let newPaneIDs = panes.map(\.id)
-    self.panes = panes
-    panesLabel = "Terminal split: \(panes.count) pane" + (panes.count == 1 ? "" : "s")
-
-    for (index, pane) in panes.enumerated() {
-      pane.setAccessibilityPaneIndex(index: index + 1, total: panes.count)
-      // Expose panes as direct children of this split group for predictable navigation.
-      pane.setAccessibilityParent(self)
-    }
-
     if newPaneIDs != lastPaneIDs {
+      self.panes = panes
+      panesLabel = "Terminal split: \(panes.count) pane" + (panes.count == 1 ? "" : "s")
+
+      for (index, pane) in panes.enumerated() {
+        pane.setAccessibilityPaneIndex(index: index + 1, total: panes.count)
+        // Expose panes as direct children of this split group for predictable navigation.
+        pane.setAccessibilityParent(self)
+      }
+
       lastPaneIDs = newPaneIDs
       // Assistive tech may cache the AX tree; nudge it to re-query when pane membership/order changes.
       NSAccessibility.post(element: self, notification: .layoutChanged)

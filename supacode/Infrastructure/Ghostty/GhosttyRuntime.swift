@@ -3,6 +3,7 @@ import Combine
 import GhosttyKit
 import Sharing
 import SwiftUI
+import Synchronization
 import UniformTypeIdentifiers
 
 final class GhosttyRuntime {
@@ -133,6 +134,7 @@ final class GhosttyRuntime {
       scheme == .dark
       ? GHOSTTY_COLOR_SCHEME_DARK
       : GHOSTTY_COLOR_SCHEME_LIGHT
+    guard lastColorScheme != ghosttyScheme else { return }
     lastColorScheme = ghosttyScheme
     ghostty_app_set_color_scheme(app, ghosttyScheme)
     applyColorSchemeToSurfaces(ghosttyScheme)
@@ -167,10 +169,6 @@ final class GhosttyRuntime {
     }
     applyConfig(config, target: target, app: app)
     ghostty_config_free(config)
-    if let lastColorScheme {
-      ghostty_app_set_color_scheme(app, lastColorScheme)
-      applyColorSchemeToSurfaces(lastColorScheme)
-    }
   }
 
   func reloadConfig(soft: Bool, target: ghostty_target_s) {
@@ -232,6 +230,8 @@ final class GhosttyRuntime {
     return Unmanaged<GhosttySurfaceBridge>.fromOpaque(userdata).takeUnretainedValue()
   }
 
+  private nonisolated static let wakeupScheduled = Atomic<Bool>(false)
+
   private nonisolated static func wakeupCallback(_ userdata: UnsafeMutableRawPointer?) {
     let userdataBits = userdata.map { UInt(bitPattern: $0) }
     if Thread.isMainThread {
@@ -240,7 +240,9 @@ final class GhosttyRuntime {
       }
       return
     }
+    guard !wakeupScheduled.exchange(true, ordering: .acquiringAndReleasing) else { return }
     DispatchQueue.main.async {
+      wakeupScheduled.store(false, ordering: .releasing)
       MainActor.assumeIsolated {
         wakeup(userdataBits: userdataBits)
       }

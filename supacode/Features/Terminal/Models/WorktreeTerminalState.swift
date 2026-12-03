@@ -561,14 +561,19 @@ final class WorktreeTerminalState {
     }
     let key = pid ?? 0
     if active {
-      busyPIDsBySurface[surfaceID, default: []].insert(key)
-    } else {
+      if busyPIDsBySurface[surfaceID]?.contains(key) != true {
+        busyPIDsBySurface[surfaceID, default: []].insert(key)
+      }
+    } else if busyPIDsBySurface[surfaceID]?.contains(key) == true {
       busyPIDsBySurface[surfaceID]?.remove(key)
       if busyPIDsBySurface[surfaceID]?.isEmpty == true {
         busyPIDsBySurface.removeValue(forKey: surfaceID)
       }
     }
-    surface.bridge.state.agentBusy = busyPIDsBySurface[surfaceID]?.isEmpty == false
+    let isBusy = busyPIDsBySurface[surfaceID]?.isEmpty == false
+    if surface.bridge.state.agentBusy != isBusy {
+      surface.bridge.state.agentBusy = isBusy
+    }
     tabManager.updateDirty(tabID, isDirty: isTabBusy(tabID))
     emitTaskStatusIfChanged()
   }

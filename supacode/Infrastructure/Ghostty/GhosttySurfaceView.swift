@@ -230,10 +230,20 @@ final class GhosttySurfaceView: NSView, Identifiable {
       surfaceRef = runtime.registerSurface(surface)
     }
     registerForDraggedTypes(Array(Self.dropTypes))
+  }
 
+  private func installEventMonitorIfNeeded() {
+    guard eventMonitor == nil else { return }
     eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyUp, .leftMouseDown]) {
       [weak self] event in
       self?.localEventHandler(event)
+    }
+  }
+
+  private func uninstallEventMonitor() {
+    if let eventMonitor {
+      NSEvent.removeMonitor(eventMonitor)
+      self.eventMonitor = nil
     }
   }
 
@@ -370,11 +380,15 @@ final class GhosttySurfaceView: NSView, Identifiable {
       })
   }
 
-  private func windowDidChangeScreen() {
+  private func updateDisplayID() {
     guard let surface, let screen = window?.screen else { return }
     let displayID =
       screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? 0
     ghostty_surface_set_display_id(surface, displayID)
+  }
+
+  private func windowDidChangeScreen() {
+    updateDisplayID()
     DispatchQueue.main.async { [weak self] in
       self?.viewDidChangeBackingProperties()
     }
@@ -394,7 +408,11 @@ final class GhosttySurfaceView: NSView, Identifiable {
       // SwiftUI can temporarily detach a pane while rebuilding split/zoom layout.
       // If we keep the stale local focus bit, detached panes still intercept bindings.
       focusDidChange(false)
+      setOcclusion(false)
+      uninstallEventMonitor()
     } else {
+      installEventMonitorIfNeeded()
+      updateDisplayID()
       // Board↔session navigation reuses the same surface view; when it returns
       // to a window it must repaint immediately. Resuming the renderer via
       // occlusion alone can otherwise leave it on a stale frame.
@@ -963,6 +981,13 @@ final class GhosttySurfaceView: NSView, Identifiable {
     lastOcclusion = nil
     lastSurfaceFocus = nil
     updateSurfaceSize()
+    // Ghostty initializes every new surface with `visible = true`. Background-
+    // spawned or auto-resumed surfaces start off-screen (`window == nil`), so
+    // mark them occluded immediately to keep their Metal renderer and display
+    // link paused until the user actually opens the session.
+    if window == nil {
+      setOcclusion(false)
+    }
   }
 
   private func updateContentScale() {
@@ -1525,21 +1550,29 @@ final class GhosttySurfaceView: NSView, Identifiable {
   }
 
   private func keyboardLayoutId() -> String? {
-    let sources = [
-      TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-      TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-      TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
-    ]
-
-    for source in sources.compactMap({ $0 }) {
-      guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
-        continue
-      }
-      let value = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue()
-      return value as String
+    if let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+      let id = Self.inputSourceID(for: source)
+    {
+      return id
     }
-
+    if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+      let id = Self.inputSourceID(for: source)
+    {
+      return id
+    }
+    if let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+      let id = Self.inputSourceID(for: source)
+    {
+      return id
+    }
     return nil
+  }
+
+  private static func inputSourceID(for source: TISInputSource) -> String? {
+    guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+      return nil
+    }
+    return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
   }
 
   private func sendMousePosition(_ event: NSEvent) {

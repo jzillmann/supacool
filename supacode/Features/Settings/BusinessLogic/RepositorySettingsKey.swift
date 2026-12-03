@@ -38,6 +38,10 @@ nonisolated struct RepositorySettingsKey: SharedKey {
     }
 
     @Shared(.settingsFile) var settingsFile: SettingsFile
+    if let existing = settingsFile.repositories[repositoryID] {
+      continuation.resume(returning: existing)
+      return
+    }
     let settings = $settingsFile.withLock { settings in
       if let existing = settings.repositories[repositoryID] {
         return existing

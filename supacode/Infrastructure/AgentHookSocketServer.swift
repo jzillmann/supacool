@@ -16,7 +16,11 @@ private nonisolated let socketLogger = SupaLogger("AgentHookSocket")
 final class AgentHookSocketServer {
   private(set) var socketPath: String?
 
-  private var listenTask: Task<Void, Never>?
+  private var readSource: DispatchSourceRead?
+  private let acceptQueue = DispatchQueue(
+    label: "io.morethan.supacool.agentHookSocket",
+    qos: .userInitiated
+  )
   /// (worktreeID, tabID, surfaceID, active, pid).
   /// `pid` is `nil` when the hook was installed before the `$PPID`
   /// extension; those clients omit the 5th field.
@@ -71,15 +75,15 @@ final class AgentHookSocketServer {
   }
 
   deinit {
-    listenTask?.cancel()
+    readSource?.cancel()
     if let socketPath {
       unlink(socketPath)
     }
   }
 
   func shutdown() {
-    listenTask?.cancel()
-    listenTask = nil
+    readSource?.cancel()
+    readSource = nil
     if let socketPath {
       unlink(socketPath)
     }
@@ -93,27 +97,12 @@ final class AgentHookSocketServer {
     let socketFD = Self.createSocket(path: path)
     guard socketFD >= 0 else { return false }
 
-    listenTask = Task.detached { [weak self] in
-      socketLogger.info("Listening on \(path)")
-      defer { close(socketFD) }
-
-      while !Task.isCancelled {
-        var pollFD = pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0)
-        let ready = poll(&pollFD, 1, 200)
-        if ready < 0 {
-          guard errno == EINTR else {
-            socketLogger.warning("poll() failed: \(String(cString: strerror(errno)))")
-            break
-          }
-          continue
-        }
-        guard ready > 0 else { continue }
-
-        guard let message = Self.acceptAndParse(socketFD: socketFD) else {
-          continue
-        }
-
-        await MainActor.run { [weak self] in
+    let source = Self.makeReadSource(
+      socketFD: socketFD,
+      queue: acceptQueue
+    ) { [weak self] message in
+      DispatchQueue.main.async { [weak self] in
+        MainActor.assumeIsolated {
           switch message {
           case .busy(let worktreeID, let tabID, let surfaceID, let active, let pid):
             self?.onBusy?(worktreeID, tabID, surfaceID, active, pid)
@@ -123,7 +112,45 @@ final class AgentHookSocketServer {
         }
       }
     }
+    readSource = source
+    source.resume()
+    socketLogger.info("Listening on \(path)")
     return true
+  }
+
+  /// Creates the `DispatchSourceRead` in a `nonisolated` context so its event
+  /// and cancel handlers never inherit `@MainActor` isolation (under Swift 6
+  /// default MainActor isolation, a handler created inside a `@MainActor`
+  /// method asserts `dispatch_assert_queue(main)` and traps on `acceptQueue`).
+  private nonisolated static func makeReadSource(
+    socketFD: Int32,
+    queue: DispatchQueue,
+    onMessage: @escaping @Sendable (Message) -> Void
+  ) -> DispatchSourceRead {
+    // Non-blocking listening socket so the DispatchSource read handler can
+    // drain every queued client connection without blocking or polling.
+    let flags = fcntl(socketFD, F_GETFL, 0)
+    if flags >= 0 {
+      _ = fcntl(socketFD, F_SETFL, flags | O_NONBLOCK)
+    }
+
+    let source = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: queue)
+    source.setEventHandler {
+      while true {
+        switch acceptNext(socketFD: socketFD) {
+        case .noMoreConnections:
+          return
+        case .malformed:
+          continue
+        case .message(let message):
+          onMessage(message)
+        }
+      }
+    }
+    source.setCancelHandler {
+      close(socketFD)
+    }
+    return source
   }
 
   // MARK: - Socket creation (nonisolated).
@@ -180,24 +207,43 @@ final class AgentHookSocketServer {
     case notification(worktreeID: String, tabID: UUID, surfaceID: UUID, notification: AgentHookNotification)
   }
 
-  private nonisolated static func acceptAndParse(
-    socketFD: Int32
-  ) -> Message? {
+  private nonisolated enum AcceptResult: Sendable {
+    case noMoreConnections
+    case malformed
+    case message(Message)
+  }
+
+  private nonisolated static func acceptNext(socketFD: Int32) -> AcceptResult {
     let clientFD = accept(socketFD, nil, nil)
     guard clientFD >= 0 else {
       let err = errno
       if err != EAGAIN, err != EWOULDBLOCK {
         socketLogger.warning("accept() failed: \(String(cString: strerror(err)))")
       }
-      return nil
+      return .noMoreConnections
     }
+    defer { close(clientFD) }
 
-    guard let data = readPayload(from: clientFD) else {
-      close(clientFD)
-      return nil
+    // On macOS/BSD, accepted FDs inherit O_NONBLOCK from the listening socket.
+    // Clear it so `readPayload` blocks briefly until the short hook payload EOFs
+    // (bounded by a 2-second receive timeout so a stalled peer can't wedge the queue).
+    let clientFlags = fcntl(clientFD, F_GETFL, 0)
+    if clientFlags >= 0 && (clientFlags & O_NONBLOCK) != 0 {
+      _ = fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
     }
-    close(clientFD)
-    return parse(data: data)
+    var timeout = timeval(tv_sec: 2, tv_usec: 0)
+    _ = setsockopt(
+      clientFD,
+      SOL_SOCKET,
+      SO_RCVTIMEO,
+      &timeout,
+      socklen_t(MemoryLayout<timeval>.size)
+    )
+
+    guard let data = readPayload(from: clientFD), let message = parse(data: data) else {
+      return .malformed
+    }
+    return .message(message)
   }
 
   nonisolated static func readPayload(

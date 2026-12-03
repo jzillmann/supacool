@@ -27,11 +27,11 @@ struct BoardView: View {
   /// without this FocusState binding, arrow keys just beep.
   @FocusState private var hasKeyboardFocus: Bool
 
-  /// Per-card frames in the board's shared coordinate space. Populated by
-  /// each card via `BoardCardFramesKey`; read by Up/Down navigation so
-  /// arrow keys jump to the card directly above/below (not just the next
-  /// one in flat index order).
-  @State private var cardFrames: [AgentSession.ID: CGRect] = [:]
+  /// Per-card frames in the board's shared coordinate space. Stored in a
+  /// non-observed reference box (NOT `@State` dict) so updating frames on
+  /// layout/scroll never triggers a SwiftUI body re-evaluation. Read only
+  /// imperatively by Up/Down navigation (`moveVertical`).
+  @State private var cardFrameBox = CardFrameBox()
 
   /// Whether the Standby / Parked pill-row buckets are expanded. Sticky
   /// within a board session (e.g. across scroll / nav into a full-screen
@@ -86,8 +86,7 @@ struct BoardView: View {
           TagFilterBar(store: store)
         }
       }
-      .coordinateSpace(name: Self.boardGridCoordSpace)
-      .onPreferenceChange(BoardCardFramesKey.self) { cardFrames = $0 }
+      .onPreferenceChange(BoardCardFramesKey.self) { cardFrameBox.frames = $0 }
       .focusable()
       .focusEffectDisabled()
       .focused($hasKeyboardFocus)
@@ -365,13 +364,13 @@ struct BoardView: View {
     let order = currentNavOrder
     guard !order.isEmpty else { return }
     guard let currentID = highlightedSessionID,
-      let currentFrame = cardFrames[currentID]
+      let currentFrame = cardFrameBox.frames[currentID]
     else {
       moveHighlight(by: direction)
       return
     }
     let eligible = Set(order)
-    let candidates = cardFrames
+    let candidates = cardFrameBox.frames
       .filter { eligible.contains($0.key) && $0.key != currentID }
       .map { (id: $0.key, frame: $0.value) }
     // Cards are top-aligned in every layout (carousel rails and matrix
@@ -443,7 +442,11 @@ struct BoardView: View {
       let live = visible.filter { status($0) != .parked }
       // The deck swallows the idle cards, but "Waiting on Me (n)" keeps
       // counting them — a collapsed pile is hidden, not gone.
-      let deck = frozenDeckSessions
+      let deck = BoardFrozenDeck.members(
+        visibleSessions: visible,
+        isExpanded: frozenDeckExpanded,
+        classify: status
+      )
       let deckIDs = Set(deck.map(\.id))
       let allWaiting = BoardNavOrder.priorityFirst(live.filter { isWaitingStatus(status($0)) })
       let waiting = deckIDs.isEmpty ? allWaiting : allWaiting.filter { !deckIDs.contains($0.id) }
@@ -470,6 +473,21 @@ struct BoardView: View {
       // one repo on disk) the caption is implied, so we keep the cards
       // clean.
       let showsRepoLabelAbove = Set(visible.map(\.repositoryID)).count >= 2
+      let bulkResumeRoutes = BoardResumeEligibility.selectedResumeRoutes(
+        sessions: visible,
+        selectedIDs: selectedSessionIDs,
+        classify: status,
+        tabExists: sessionTabExists
+      )
+      let renderContext = BoardRenderContext(
+        statusByID: statusByID,
+        debugLinksByID: buildDebugLinksByID(),
+        showsRepoLabelAbove: showsRepoLabelAbove,
+        bulkResumeRoutes: bulkResumeRoutes
+      )
+      let layoutSignature = visible.map { session in
+        "\(session.id.uuidString):\(status(session).label):\(session.isPriority)"
+      }
       ScrollViewReader { boardProxy in
         ScrollView {
           VStack(alignment: .leading, spacing: 20) {
@@ -547,7 +565,7 @@ struct BoardView: View {
               sessions: waiting,
               dimmed: false,
               emptyMessage: "Nothing waiting on you.",
-              showsRepoLabelAbove: showsRepoLabelAbove,
+              context: renderContext,
               headerCount: waitingCount,
               frozenDeck: deck,
               onRestackFrozenDeck: canRestack ? { setFrozenDeckExpanded(false) } : nil
@@ -562,7 +580,7 @@ struct BoardView: View {
                 sessions: checksPending,
                 dimmed: true,
                 emptyMessage: nil,
-                showsRepoLabelAbove: showsRepoLabelAbove
+                context: renderContext
               )
             }
             if !inProgress.isEmpty {
@@ -575,7 +593,7 @@ struct BoardView: View {
                 sessions: inProgress,
                 dimmed: true,
                 emptyMessage: nil,
-                showsRepoLabelAbove: showsRepoLabelAbove
+                context: renderContext
               )
             }
             if !standby.isEmpty || !coldParked.isEmpty || !shelves.isEmpty {
@@ -642,7 +660,7 @@ struct BoardView: View {
                   dimmed: false,
                   emptyMessage: nil,
                   hidesHeader: true,
-                  showsRepoLabelAbove: showsRepoLabelAbove
+                  context: renderContext
                 )
               }
               if parkedBucketExpanded && !coldParked.isEmpty {
@@ -651,8 +669,12 @@ struct BoardView: View {
             }
           }
           .padding(20)
+          // Coordinate space sits INSIDE the ScrollView content so vertical
+          // scrolling does not change card frames and trigger preference
+          // updates at 60–120 Hz.
+          .coordinateSpace(name: Self.boardGridCoordSpace)
         }
-        .animation(boardReorderAnimation, value: boardLayoutSignature(visible: visible))
+        .animation(boardReorderAnimation, value: layoutSignature)
         // In matrix mode the per-bucket carousels (and their scroll
         // proxies) don't exist, so keep the keyboard-highlighted card
         // in view by scrolling the whole board instead.
@@ -729,7 +751,7 @@ struct BoardView: View {
     dimmed: Bool,
     emptyMessage: String?,
     hidesHeader: Bool = false,
-    showsRepoLabelAbove: Bool = false,
+    context: BoardRenderContext,
     headerCount: Int? = nil,
     frozenDeck: [AgentSession] = [],
     onRestackFrozenDeck: (() -> Void)? = nil
@@ -773,7 +795,7 @@ struct BoardView: View {
               sectionCards(
                 sessions: sessions,
                 dimmed: dimmed,
-                showsRepoLabelAbove: showsRepoLabelAbove,
+                context: context,
                 frozenDeck: frozenDeck
               )
             }
@@ -785,7 +807,7 @@ struct BoardView: View {
                   sectionCards(
                     sessions: sessions,
                     dimmed: dimmed,
-                    showsRepoLabelAbove: showsRepoLabelAbove,
+                    context: context,
                     frozenDeck: frozenDeck
                   )
                 }
@@ -929,10 +951,9 @@ struct BoardView: View {
   private func sectionCards(
     sessions: [AgentSession],
     dimmed: Bool,
-    showsRepoLabelAbove: Bool,
+    context: BoardRenderContext,
     frozenDeck: [AgentSession] = []
   ) -> some View {
-    let bulkResumeRoutes = selectedResumeRoutes
     if !frozenDeck.isEmpty {
       FrozenDeckCardView(
         sessions: frozenDeck,
@@ -941,31 +962,19 @@ struct BoardView: View {
         onExpand: { setFrozenDeckExpanded(true) }
       )
       .frame(width: boardCardWidth)
-      .fixedSize(horizontal: false, vertical: true)
       .id(Self.frozenDeckScrollID)
       .transition(.opacity.combined(with: .scale(scale: 0.98)))
       // The deck stands in for cards that carry a repo caption above them.
       // Without the matching top inset it sits proud of its neighbours.
-      .padding(.top, showsRepoLabelAbove ? 20 : 0)
+      .padding(.top, context.showsRepoLabelAbove ? 20 : 0)
     }
     ForEach(sessions, id: \.id) { session in
       sessionCard(
         session: session,
         dimmed: dimmed,
-        showsRepoLabelAbove: showsRepoLabelAbove,
-        bulkResumeRoutes: bulkResumeRoutes
+        context: context
       )
       .frame(width: boardCardWidth)
-      // Both bucket layouts are lazy containers that propose a *concrete*
-      // height to their cells (the rail's LazyHStack forwards the ScrollView
-      // viewport height; the matrix LazyVGrid its computed row height). A
-      // card that grows after first layout — reference chips arrive async
-      // from the transcript scanner — can then never report its larger ideal
-      // height back (frame(minHeight:) just echoes the proposal), so the
-      // container keeps the stale height and the card's clipShape cuts off
-      // the footer. fixedSize(vertical:) sizes the card to its ideal height
-      // so the growth propagates and the rail/row grows with it.
-      .fixedSize(horizontal: false, vertical: true)
       .id(session.id)
       .transition(.opacity.combined(with: .scale(scale: 0.98)))
       .background(
@@ -987,17 +996,15 @@ struct BoardView: View {
   private func sessionCard(
     session: AgentSession,
     dimmed: Bool,
-    showsRepoLabelAbove: Bool,
-    bulkResumeRoutes: [BoardSelectedResumeRoute]
+    context: BoardRenderContext
   ) -> some View {
-    let sessionStatus = classify(session)
-    let debugLink = debugLinkDescriptor(for: session)
+    let sessionStatus = context.statusByID[session.id] ?? classify(session)
+    let debugLink = context.debugLinksByID[session.id]
     let onDebugLinkTap: (() -> Void)? = {
       guard let targetID = debugLink?.targetID else { return nil }
       return { store.send(.focusSession(id: targetID)) }
     }()
     let flow = flowActions(for: session, status: sessionStatus)
-    let selectedResumeCount = bulkResumeRoutes.count
     let card = SessionCardContainer(
       session: session,
       repositoryName: repositories[id: session.repositoryID]?.name,
@@ -1010,8 +1017,8 @@ struct BoardView: View {
       isHighlighted: highlightedSessionID == session.id,
       isActiveParked: session.parkedActive,
       isSelected: selectedSessionIDs.contains(session.id),
-      selectedResumeCount: selectedResumeCount,
-      selectedPickerResumeCount: bulkResumeRoutes.filter(\.usesPicker).count,
+      selectedResumeCount: context.bulkResumeRoutes.count,
+      selectedPickerResumeCount: context.bulkResumeRoutes.filter(\.usesPicker).count,
       onTap: { handleCardTap(session) },
       onRemove: { remove(from: session) },
       onRename: { onRenameSession(session) },
@@ -1023,8 +1030,8 @@ struct BoardView: View {
       onResume: flow.onResume,
       onResumeInPlace: flow.onResumeInPlace,
       onResumePicker: flow.onResumePicker,
-      onResumeSelected: (selectedSessionIDs.contains(session.id) && selectedResumeCount > 1)
-        ? { resumeSelectedSessions(routes: bulkResumeRoutes) }
+      onResumeSelected: (selectedSessionIDs.contains(session.id) && context.bulkResumeRoutes.count > 1)
+        ? { resumeSelectedSessions(routes: context.bulkResumeRoutes) }
         : nil,
       onPark: flow.onPark,
       onParkActive: flow.onParkActive,
@@ -1087,7 +1094,7 @@ struct BoardView: View {
       onPinToNewGroup: { name in
         store.send(.pinSessionToNewGroup(id: session.id, name: name))
       },
-      showsRepoLabelAbove: showsRepoLabelAbove
+      showsRepoLabelAbove: context.showsRepoLabelAbove
     )
     return cardDragAndDrop(card, session: session)
   }
@@ -1285,35 +1292,58 @@ struct BoardView: View {
     let targetID: AgentSession.ID
   }
 
-  private func debugLinkDescriptor(for session: AgentSession) -> SessionDebugLinkDescriptor? {
-    if let sourceID = session.debugSourceSessionID,
-      let source = store.sessions.first(where: { $0.id == sourceID })
-    {
-      return SessionDebugLinkDescriptor(
-        title: "Debug of: \(source.displayName)",
-        targetID: source.id
-      )
-    }
+  /// Shared per-render board snapshot computed once in `bodyContent` so
+  /// cards don't re-classify sessions or do O(N) debug-link scans per card.
+  private struct BoardRenderContext {
+    let statusByID: [AgentSession.ID: BoardSessionStatus]
+    let debugLinksByID: [AgentSession.ID: SessionDebugLinkDescriptor]
+    let showsRepoLabelAbove: Bool
+    let bulkResumeRoutes: [BoardSelectedResumeRoute]
+  }
 
-    let latestChild = store.sessions
-      .filter { $0.debugSourceSessionID == session.id }
-      .sorted { $0.createdAt > $1.createdAt }
-      .first
-    guard let latestChild else { return nil }
-    return SessionDebugLinkDescriptor(
-      title: "Debug session: \(latestChild.displayName)",
-      targetID: latestChild.id
-    )
+  /// Non-observed reference box for card frames so preference updates never
+  /// mutate `@State` or trigger SwiftUI body re-evaluations.
+  @MainActor
+  private final class CardFrameBox {
+    var frames: [AgentSession.ID: CGRect] = [:]
+  }
+
+  private func buildDebugLinksByID() -> [AgentSession.ID: SessionDebugLinkDescriptor] {
+    let sessions = store.sessions
+    var byID: [AgentSession.ID: AgentSession] = [:]
+    byID.reserveCapacity(sessions.count)
+    var latestChildBySourceID: [AgentSession.ID: AgentSession] = [:]
+    for session in sessions {
+      byID[session.id] = session
+      if let sourceID = session.debugSourceSessionID {
+        if let existing = latestChildBySourceID[sourceID] {
+          if session.createdAt > existing.createdAt {
+            latestChildBySourceID[sourceID] = session
+          }
+        } else {
+          latestChildBySourceID[sourceID] = session
+        }
+      }
+    }
+    var result: [AgentSession.ID: SessionDebugLinkDescriptor] = [:]
+    for session in sessions {
+      if let sourceID = session.debugSourceSessionID, let source = byID[sourceID] {
+        result[session.id] = SessionDebugLinkDescriptor(
+          title: "Debug of: \(source.displayName)",
+          targetID: source.id
+        )
+      } else if let latestChild = latestChildBySourceID[session.id] {
+        result[session.id] = SessionDebugLinkDescriptor(
+          title: "Debug session: \(latestChild.displayName)",
+          targetID: latestChild.id
+        )
+      }
+    }
+    return result
   }
 
   private func isWaitingStatus(_ status: BoardSessionStatus) -> Bool {
     BoardNavOrder.isWaitingStatus(status)
-  }
-
-  private func boardLayoutSignature(visible: [AgentSession]) -> [String] {
-    visible.map { session in
-      "\(session.id.uuidString):\(classify(session).label):\(session.isPriority)"
-    }
   }
 }
 

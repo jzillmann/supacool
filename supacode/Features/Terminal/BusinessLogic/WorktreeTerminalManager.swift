@@ -754,6 +754,13 @@ final class WorktreeTerminalManager {
     let creationSurfaceID = states[worktreeID]?
       .creationSurfaceID(for: TerminalTabID(rawValue: tabID))
     let hookAgentID = notification.agent.lowercased()
+    guard shouldCaptureAgentNativeSessionID(
+      tabID: tabID,
+      surfaceID: surfaceID,
+      creationSurfaceID: creationSurfaceID,
+      hookAgentID: hookAgentID,
+      sessionID: sessionID
+    ) else { return }
     $agentSessions.withLock { sessions in
       // 1. Pane terminal for this surface.
       if let (sessionIndex, terminalIndex) =
@@ -853,6 +860,53 @@ final class WorktreeTerminalManager {
     }
   }
 
+  /// Pre-checks outside `$agentSessions.withLock` whether a hook notification
+  /// will actually mutate `agentSessions`. `swift-sharing`'s `withLock` fires
+  /// observation mutations and `SharedKey.save` even on early return, so
+  /// skipping no-op hooks avoids full-window redraws and disk saves.
+  private func shouldCaptureAgentNativeSessionID(
+    tabID: UUID,
+    surfaceID: UUID,
+    creationSurfaceID: UUID?,
+    hookAgentID: String,
+    sessionID: String
+  ) -> Bool {
+    if let (sessionIndex, terminalIndex) =
+      Self.paneIndices(forSurfaceID: surfaceID, in: agentSessions)
+    {
+      let terminal = agentSessions[sessionIndex].terminals[terminalIndex]
+      let storedAgentID = terminal.agent?.id.lowercased()
+      if storedAgentID == hookAgentID {
+        return terminal.agentNativeSessionID != sessionID
+      }
+      if terminal.hostTabID == nil {
+        terminalLogger.warning(
+          "Ignoring \(hookAgentID) hook session id for terminal \(terminal.id) — "
+            + "registered as \(storedAgentID ?? "shell")"
+        )
+        return false
+      }
+      return true
+    }
+    guard let (sessionIndex, terminalIndex) =
+      Self.indices(for: tabID, in: agentSessions)
+    else { return false }
+    if let creationSurfaceID, creationSurfaceID != surfaceID {
+      return true
+    }
+    let terminal = agentSessions[sessionIndex].terminals[terminalIndex]
+    let storedAgentID = terminal.agent?.id.lowercased()
+    let isShellPromotion = terminal.role == .shell && storedAgentID == nil
+    guard storedAgentID == hookAgentID || isShellPromotion else {
+      terminalLogger.warning(
+        "Ignoring \(hookAgentID) hook session id for tab \(tabID) — "
+          + "session terminal is registered as \(storedAgentID ?? "shell")"
+      )
+      return false
+    }
+    return terminal.agentNativeSessionID != sessionID || isShellPromotion
+  }
+
   /// Locate the (session, terminal) index pair owning a given tab id.
   /// Supports both the primary agent tab (where `session.id == tabID`) and
   /// auxiliary terminals living in the session's composition.
@@ -918,6 +972,11 @@ final class WorktreeTerminalManager {
   }
 
   private func unparkSessionIfNeeded(tabID: TerminalTabID) {
+    // Check outside `withLock` so non-parked keystrokes never fire
+    // `swift-sharing` observation mutations or enqueue a session save.
+    guard let (preIndex, _) = Self.indices(for: tabID.rawValue, in: agentSessions),
+      agentSessions[preIndex].parked
+    else { return }
     var didUnpark = false
     let now = Date()
     $agentSessions.withLock { sessions in
@@ -944,20 +1003,27 @@ final class WorktreeTerminalManager {
     // Every hook (busy or notification) funnels through here, which makes it
     // the one place that re-arms the working-screen scan for this tab.
     noteAgentSignal(tabID: tabID)
-    $agentSessions.withLock { sessions in
-      // Pane terminals resolve by surface; anything else attributes to the
-      // tab terminal (incl. pre-adoption pane hooks — harmless, the bit
-      // means "hooks are live in this tab").
-      let resolved =
-        Self.paneIndices(forSurfaceID: surfaceID, in: sessions)
-        ?? Self.indices(for: tabID, in: sessions)
-      guard let (sessionIndex, terminalIndex) = resolved else { return }
-      guard !sessions[sessionIndex].terminals[terminalIndex].hasObservedInitialAgentEvent
-      else { return }
-      let terminalID = sessions[sessionIndex].terminals[terminalIndex].id
-      sessions[sessionIndex].updateTerminal(id: terminalID) {
-        $0.hasObservedInitialAgentEvent = true
-        $0.lastActivityAt = Date()
+    let preResolved =
+      Self.paneIndices(forSurfaceID: surfaceID, in: agentSessions)
+      ?? Self.indices(for: tabID, in: agentSessions)
+    if let (preSessionIndex, preTerminalIndex) = preResolved,
+      !agentSessions[preSessionIndex].terminals[preTerminalIndex].hasObservedInitialAgentEvent
+    {
+      $agentSessions.withLock { sessions in
+        // Pane terminals resolve by surface; anything else attributes to the
+        // tab terminal (incl. pre-adoption pane hooks — harmless, the bit
+        // means "hooks are live in this tab").
+        let resolved =
+          Self.paneIndices(forSurfaceID: surfaceID, in: sessions)
+          ?? Self.indices(for: tabID, in: sessions)
+        guard let (sessionIndex, terminalIndex) = resolved else { return }
+        guard !sessions[sessionIndex].terminals[terminalIndex].hasObservedInitialAgentEvent
+        else { return }
+        let terminalID = sessions[sessionIndex].terminals[terminalIndex].id
+        sessions[sessionIndex].updateTerminal(id: terminalID) {
+          $0.hasObservedInitialAgentEvent = true
+          $0.lastActivityAt = Date()
+        }
       }
     }
     firstHookDeadmanTasks.removeValue(forKey: tabID)?.cancel()
@@ -1727,7 +1793,9 @@ final class WorktreeTerminalManager {
     if source == "hook", let surfaceID {
       tracker.hookSurfaceID = surfaceID
     }
-    awaitingInputByTab[tabID] = tracker
+    if awaitingInputByTab[tabID] != tracker {
+      awaitingInputByTab[tabID] = tracker
+    }
     // Edge-triggered: don't spam the trace on every 1s screen-scan tick
     // that merely re-confirms an already-active awaiting state.
     if !wasActive {
@@ -1780,7 +1848,9 @@ final class WorktreeTerminalManager {
     }
 
     if tracker.presented {
-      awaitingInputByTab[tabID] = tracker
+      if awaitingInputByTab[tabID] != tracker {
+        awaitingInputByTab[tabID] = tracker
+      }
       scheduleAwaitingInputPresentationReconciliation(for: tabID, desiredState: false)
     } else {
       awaitingInputDebounceTasks.removeValue(forKey: tabID)?.cancel()
@@ -1841,12 +1911,16 @@ final class WorktreeTerminalManager {
 
   private func clearDeferredWork(tabID: UUID) {
     deferredWorkExpiryTasks.removeValue(forKey: tabID)?.cancel()
-    deferredWorkByTab.removeValue(forKey: tabID)
+    if deferredWorkByTab[tabID] != nil {
+      deferredWorkByTab.removeValue(forKey: tabID)
+    }
   }
 
   private func expireDeferredWork(tabID: UUID) {
     deferredWorkExpiryTasks[tabID] = nil
-    deferredWorkByTab.removeValue(forKey: tabID)
+    if deferredWorkByTab[tabID] != nil {
+      deferredWorkByTab.removeValue(forKey: tabID)
+    }
   }
 
   private func markSubmittedInitialInputIfNeeded(
@@ -1974,12 +2048,16 @@ final class WorktreeTerminalManager {
 
   private func clearOptimisticBusy(tabID: UUID) {
     optimisticBusyExpiryTasks.removeValue(forKey: tabID)?.cancel()
-    optimisticBusyByTab.removeValue(forKey: tabID)
+    if optimisticBusyByTab[tabID] != nil {
+      optimisticBusyByTab.removeValue(forKey: tabID)
+    }
   }
 
   private func expireOptimisticBusy(tabID: UUID) {
     optimisticBusyExpiryTasks[tabID] = nil
-    optimisticBusyByTab.removeValue(forKey: tabID)
+    if optimisticBusyByTab[tabID] != nil {
+      optimisticBusyByTab.removeValue(forKey: tabID)
+    }
   }
 
   // MARK: - Screen-working lease
@@ -2071,12 +2149,16 @@ final class WorktreeTerminalManager {
       // surface has visibly moved past the prompt.
       if Self.isAwaitingInputPromptScreen(newFingerprint) {
         tracker.lastScreenFingerprint = newFingerprint
-        awaitingInputByTab[tabID] = tracker
+        if awaitingInputByTab[tabID] != tracker {
+          awaitingInputByTab[tabID] = tracker
+        }
         scheduleAwaitingInputExpiry(for: tabID)
         return
       }
       tracker.lastScreenFingerprint = newFingerprint
-      awaitingInputByTab[tabID] = tracker
+      if awaitingInputByTab[tabID] != tracker {
+        awaitingInputByTab[tabID] = tracker
+      }
       clearAwaitingInput(tabID: tabID, reason: "activity-resumed")
       return
     }
@@ -2613,7 +2695,9 @@ final class WorktreeTerminalManager {
 
     tracker.presented = desiredState
     if tracker.rawActive || tracker.presented {
-      awaitingInputByTab[tabID] = tracker
+      if awaitingInputByTab[tabID] != tracker {
+        awaitingInputByTab[tabID] = tracker
+      }
     } else {
       awaitingInputByTab.removeValue(forKey: tabID)
     }

@@ -13,6 +13,12 @@ nonisolated struct RepositoryRootsKey: SharedKey {
     continuation: LoadContinuation<[String]>
   ) {
     @Shared(.settingsFile) var settingsFile: SettingsFile
+    let current = settingsFile.repositoryRoots
+    let normalized = RepositoryPathNormalizer.normalize(current)
+    if normalized == current {
+      continuation.resume(returning: normalized)
+      return
+    }
     let roots = $settingsFile.withLock { settings in
       let normalized = RepositoryPathNormalizer.normalize(settings.repositoryRoots)
       if normalized != settings.repositoryRoots {
@@ -56,6 +62,12 @@ nonisolated struct PinnedWorktreeIDsKey: SharedKey {
     continuation: LoadContinuation<[Worktree.ID]>
   ) {
     @Shared(.settingsFile) var settingsFile: SettingsFile
+    let current = settingsFile.pinnedWorktreeIDs
+    let normalized = RepositoryPathNormalizer.normalize(current)
+    if normalized == current {
+      continuation.resume(returning: normalized)
+      return
+    }
     let ids = $settingsFile.withLock { settings in
       let normalized = RepositoryPathNormalizer.normalize(settings.pinnedWorktreeIDs)
       if normalized != settings.pinnedWorktreeIDs {

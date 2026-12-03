@@ -108,7 +108,6 @@ struct SessionCardView: View {
   @State private var addLinkText: String = ""
   @State private var isPinToGroupPromptShown: Bool = false
   @State private var newGroupName: String = ""
-  @Environment(\.sessionFootprintStore) private var footprintStore
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -183,7 +182,20 @@ struct SessionCardView: View {
       maxHeight: Self.cardHeight,
       alignment: .topLeading
     )
-    .background(cardBackground)
+    .background {
+      cardShape
+        .fill(cardBackground)
+        .shadow(
+          color: session.isPriority ? priorityColor.opacity(isHovered ? 0.24 : 0.16) : .clear,
+          radius: session.isPriority ? 10 : 0,
+          y: session.isPriority ? 4 : 0
+        )
+        .shadow(
+          color: checksGlowColor.opacity(isHovered ? 0.55 : 0.40),
+          radius: checksGlowColor == .clear ? 0 : 12,
+          y: 0
+        )
+    }
     .overlay {
       cardShape
         .strokeBorder(cardBorderColor, lineWidth: cardBorderWidth)
@@ -194,16 +206,6 @@ struct SessionCardView: View {
         CrackedGlassOverlay(seed: crackSeed, intensity: crackIntensity)
       }
     }
-    .shadow(
-      color: session.isPriority ? priorityColor.opacity(isHovered ? 0.24 : 0.16) : .clear,
-      radius: session.isPriority ? 10 : 0,
-      y: session.isPriority ? 4 : 0
-    )
-    .shadow(
-      color: checksGlowColor.opacity(isHovered ? 0.55 : 0.40),
-      radius: checksGlowColor == .clear ? 0 : 12,
-      y: 0
-    )
     .clipShape(cardShape)
     .contentShape(cardShape)
     // The card hosts its own info/unpark buttons, so a giant outer Button
@@ -600,9 +602,7 @@ struct SessionCardView: View {
 
   private var footer: some View {
     HStack(spacing: 8) {
-      if let footprint = footprintStore?.footprint(for: session.id) {
-        footprintBadge(footprint: footprint)
-      }
+      SessionCardFootprintBadge(sessionID: session.id)
       // Lives in the footer, not the header: the header row already carries the
       // status/reason chips and was overflowing on PR-backed cards.
       if let serverLifecycle {
@@ -870,49 +870,56 @@ struct SessionCardView: View {
 
   private var priorityColor: Color { .orange }
 
-  private var relativeTimestamp: String {
+  private static let relativeDateFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
     formatter.unitsStyle = .abbreviated
-    return formatter.localizedString(for: session.lastActivityAt, relativeTo: Date())
-  }
+    return formatter
+  }()
 
-  /// Compact memory badge shown on the card footer when the shared
-  /// footprint store has a sample for this session. Goes orange at
-  /// 2 GB and red at 6 GB per-session — picks up the go-vet-Pulumi
-  /// class of runaway well before it dominates the machine.
-  @ViewBuilder
-  private func footprintBadge(
-    footprint: ProcessFootprintSnapshot.SessionFootprint
-  ) -> some View {
-    let tint = Self.footprintTint(for: footprint.aggregatedBytes)
-    HStack(spacing: 4) {
-      Image(systemName: "memorychip")
-        .font(.caption2)
-        .accessibilityHidden(true)
-      Text(FootprintChip.formatBytes(footprint.aggregatedBytes))
-        .font(.caption2.monospacedDigit())
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
+  private var relativeTimestamp: String {
+    Self.relativeDateFormatter.localizedString(for: session.lastActivityAt, relativeTo: Date())
+  }
+}
+
+/// Leaf view that subscribes to `SessionFootprintStore` so 20-second RSS
+/// samples only invalidate this tiny capsule rather than the whole card.
+private struct SessionCardFootprintBadge: View {
+  let sessionID: AgentSession.ID
+  @Environment(\.sessionFootprintStore) private var footprintStore
+
+  var body: some View {
+    if let footprint = footprintStore?.footprint(for: sessionID) {
+      let tint = Self.footprintTint(for: footprint.aggregatedBytes)
+      let formatted = FootprintChip.formatBytes(footprint.aggregatedBytes)
+      HStack(spacing: 4) {
+        Image(systemName: "memorychip")
+          .font(.caption2)
+          .accessibilityHidden(true)
+        Text(formatted)
+          .font(.caption2.monospacedDigit())
+          .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
+      }
+      .foregroundStyle(tint)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2)
+      .background(tint.opacity(0.12))
+      .clipShape(Capsule())
+      .fixedSize(horizontal: true, vertical: false)
+      .accessibilityLabel("Memory footprint: \(formatted)")
+      .help(Self.footprintHelp(footprint, formattedTotal: formatted))
     }
-    .foregroundStyle(tint)
-    .padding(.horizontal, 6)
-    .padding(.vertical, 2)
-    .background(tint.opacity(0.12))
-    .clipShape(Capsule())
-    .fixedSize(horizontal: true, vertical: false)
-    .accessibilityLabel("Memory footprint: \(FootprintChip.formatBytes(footprint.aggregatedBytes))")
-    .help(footprintHelp(footprint))
   }
 
-  private func footprintHelp(
-    _ footprint: ProcessFootprintSnapshot.SessionFootprint
+  private static func footprintHelp(
+    _ footprint: ProcessFootprintSnapshot.SessionFootprint,
+    formattedTotal: String
   ) -> String {
     let procs =
       "\(footprint.processCount) process"
       + (footprint.processCount == 1 ? "" : "es")
     let base =
-      "\(procs) rooted at PID \(footprint.anchorPID) — "
-      + "\(FootprintChip.formatBytes(footprint.aggregatedBytes))"
+      "\(procs) rooted at PID \(footprint.anchorPID) — \(formattedTotal)"
     if let heavy = footprint.heaviestLeaf, heavy.pid != footprint.anchorPID {
       return base + "\nHeaviest: \(FootprintChip.formatBytes(heavy.rssBytes)) \(heavy.command)"
     }

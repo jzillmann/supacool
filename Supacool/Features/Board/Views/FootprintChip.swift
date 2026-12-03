@@ -24,6 +24,7 @@ struct FootprintChip: View {
   let store: SessionFootprintStore
 
   @State private var isSheetPresented: Bool = false
+  @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
     Button {
@@ -44,7 +45,10 @@ struct FootprintChip: View {
     }
     .buttonStyle(.bordered)
     .help(helpText)
-    .task { await pollLoop() }
+    .task(id: scenePhase == .active) {
+      guard scenePhase == .active else { return }
+      await pollLoop()
+    }
     .sheet(isPresented: $isSheetPresented) {
       FootprintAnalysisSheet(
         snapshot: store.snapshot,
@@ -87,11 +91,15 @@ struct FootprintChip: View {
     }
   }
 
-  static func formatBytes(_ bytes: UInt64) -> String {
+  private static let byteCountFormatter: ByteCountFormatter = {
     let formatter = ByteCountFormatter()
     formatter.allowedUnits = [.useGB, .useMB]
     formatter.countStyle = .memory
-    return formatter.string(fromByteCount: Int64(bytes))
+    return formatter
+  }()
+
+  static func formatBytes(_ bytes: UInt64) -> String {
+    byteCountFormatter.string(fromByteCount: Int64(bytes))
   }
 }
 

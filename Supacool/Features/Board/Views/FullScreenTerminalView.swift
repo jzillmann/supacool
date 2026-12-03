@@ -155,8 +155,6 @@ struct FullScreenTerminalView: View {
   /// (or Fork, GitUp, SourceTree, etc.) until we surface a proper setting.
   @AppStorage("supacool.gitGuiApp") private var gitGuiApp: String = "Fork"
 
-  @Dependency(GitClientDependency.self) private var gitClient
-
   /// Cached Linear inbox records, used to hover-preview a session's ticket
   /// chip (title + markdown description) without leaving the terminal. Only
   /// the open full-screen view subscribes — board cards don't, to keep the
@@ -182,9 +180,6 @@ struct FullScreenTerminalView: View {
   /// Draft branch name shown in the convert-to-worktree popover.
   /// Initialized from the session display name when the popover opens.
   @State private var convertBranchDraft: String = ""
-  /// Latest `git status --porcelain` count for the current workspace.
-  /// Drives the dirty badge on the Quick Diff toolbar icon.
-  @State private var uncommittedChangeCount: Int?
 
   /// First leaf we ever observed in this session's tab — the agent's
   /// own surface. Captured the first time the tab has exactly one leaf
@@ -720,124 +715,21 @@ struct FullScreenTerminalView: View {
 
   /// Combined diff button: left-click opens the in-house QuickDiffSheet;
   /// right-click lets the user pick between the built-in view and any
-  /// external git GUI (Fork, Tower, etc.). The currently selected
-  /// external app is remembered in `gitGuiApp` and shown with a checkmark.
+  /// external git GUI (Fork, Tower, etc.). Isolated into its own child view
+  /// so periodic `git status` polling never invalidates `FullScreenTerminalView`
+  /// or its live Ghostty terminal container.
   @ViewBuilder
   private var openDiffButton: some View {
-    // Diff is a display/context operation — show the user's current
-    // workspace, not the immutable state anchor.
-    let url = URL(fileURLWithPath: session.currentWorkspacePath)
-    Button {
-      isQuickDiffPresented = true
-    } label: {
-      ZStack(alignment: .topTrailing) {
-        Image(systemName: "plus.forwardslash.minus")
-          .font(.system(size: 13, weight: .medium))
-        if hasUncommittedChanges {
-          Circle()
-            .fill(.orange)
-            .frame(width: 6, height: 6)
-            .offset(x: 3, y: -3)
-            .accessibilityHidden(true)
-        }
-      }
-      .modifier(HeaderIconTintStyle(tint: hasUncommittedChanges ? .orange : .secondary))
-      .accessibilityLabel("Open diff")
-      .accessibilityValue(diffStatusAccessibilityValue)
-    }
-    .buttonStyle(.plain)
-    .help(openDiffHelpText)
-    .task(id: "\(session.id)#\(session.currentWorkspacePath)") {
-      await refreshUncommittedChangeCountLoop(worktreeURL: url)
-    }
-    .contextMenu {
-      Section("Open diff in") {
-        Button {
-          isQuickDiffPresented = true
-        } label: {
-          Label("Built-in Quick Diff (⌘⇧D)", systemImage: "plus.forwardslash.minus")
-        }
-        Divider()
-        ForEach(Self.gitGuiPresets, id: \.self) { preset in
-          Button {
-            gitGuiApp = preset
-            openInGitGui(url: url)
-          } label: {
-            if preset == gitGuiApp {
-              Label(preset, systemImage: "checkmark")
-            } else {
-              Text(preset)
-            }
-          }
-        }
-        Divider()
-        Button("Set Custom App…") {
-          gitGuiAppDraft = gitGuiApp
-          isEditingGitGuiApp = true
-        }
-      }
-    }
-    .sheet(isPresented: $isQuickDiffPresented) {
-      QuickDiffSheet(
-        worktreeURL: URL(fileURLWithPath: session.currentWorkspacePath),
-        onDismiss: { isQuickDiffPresented = false }
-      )
-    }
-    .alert("Git GUI app", isPresented: $isEditingGitGuiApp) {
-      TextField("App name", text: $gitGuiAppDraft)
-      Button("Cancel", role: .cancel) {}
-      Button("Save") {
-        let trimmed = gitGuiAppDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { gitGuiApp = trimmed }
-      }
-    } message: {
-      Text("Name of the macOS app to launch (as it appears in /Applications). Used with `open -a`.")
-    }
-  }
-
-  private var hasUncommittedChanges: Bool {
-    (uncommittedChangeCount ?? 0) > 0
-  }
-
-  private var openDiffHelpText: String {
-    guard let uncommittedChangeCount else {
-      return "Open diff (⌘⇧D · right-click for external apps)"
-    }
-    guard uncommittedChangeCount > 0 else {
-      return "Open diff (working tree clean · ⌘⇧D · right-click for external apps)"
-    }
-    let noun = uncommittedChangeCount == 1 ? "change" : "changes"
-    return "Open diff (\(uncommittedChangeCount) uncommitted \(noun) · ⌘⇧D · right-click for external apps)"
-  }
-
-  private var diffStatusAccessibilityValue: String {
-    guard let uncommittedChangeCount else { return "Git status unknown" }
-    guard uncommittedChangeCount > 0 else { return "No uncommitted changes" }
-    let noun = uncommittedChangeCount == 1 ? "change" : "changes"
-    return "\(uncommittedChangeCount) uncommitted \(noun)"
-  }
-
-  private func refreshUncommittedChangeCountLoop(worktreeURL: URL) async {
-    uncommittedChangeCount = nil
-    while !Task.isCancelled {
-      await refreshUncommittedChangeCount(worktreeURL: worktreeURL)
-      do {
-        try await Task.sleep(for: Self.diffStatusRefreshInterval)
-      } catch {
-        return
-      }
-    }
-  }
-
-  private func refreshUncommittedChangeCount(worktreeURL: URL) async {
-    do {
-      let output = try await gitClient.statusPorcelain(worktreeURL)
-      guard !Task.isCancelled else { return }
-      uncommittedChangeCount = PorcelainStatusParser.parse(output).count
-    } catch {
-      guard !Task.isCancelled else { return }
-      uncommittedChangeCount = nil
-    }
+    FullScreenDiffButton(
+      sessionID: session.id,
+      workspacePath: session.currentWorkspacePath,
+      gitGuiApp: $gitGuiApp,
+      isQuickDiffPresented: $isQuickDiffPresented,
+      isEditingGitGuiApp: $isEditingGitGuiApp,
+      gitGuiAppDraft: $gitGuiAppDraft,
+      gitGuiPresets: Self.gitGuiPresets,
+      openInGitGui: openInGitGui
+    )
   }
 
   /// Small ⓘ button in the header that surfaces the session's initial
@@ -1227,8 +1119,6 @@ struct FullScreenTerminalView: View {
     }
   }
 
-  private static let diffStatusRefreshInterval: Duration = .seconds(5)
-
   /// Built-in presets for the right-click menu. Manually curated — these
   /// are the common macOS git GUIs. Custom entries go through the
   /// "Set Custom…" alert.
@@ -1600,5 +1490,145 @@ private struct HeaderIconTintStyle: ViewModifier {
       .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
       .onHover { isHovered = $0 }
       .animation(.easeOut(duration: 0.12), value: isHovered)
+  }
+}
+
+/// Isolated diff toolbar button so periodic `git status --porcelain` polling
+/// only invalidates this button (never `FullScreenTerminalView` or its live
+/// Ghostty terminal surface) and pauses while the app is inactive.
+private struct FullScreenDiffButton: View {
+  let sessionID: AgentSession.ID
+  let workspacePath: String
+  @Binding var gitGuiApp: String
+  @Binding var isQuickDiffPresented: Bool
+  @Binding var isEditingGitGuiApp: Bool
+  @Binding var gitGuiAppDraft: String
+  let gitGuiPresets: [String]
+  let openInGitGui: (URL) -> Void
+
+  @State private var uncommittedChangeCount: Int?
+  @Environment(\.scenePhase) private var scenePhase
+  @Dependency(GitClientDependency.self) private var gitClient
+
+  private static let diffStatusRefreshInterval: Duration = .seconds(15)
+
+  var body: some View {
+    let url = URL(fileURLWithPath: workspacePath)
+    Button {
+      isQuickDiffPresented = true
+    } label: {
+      ZStack(alignment: .topTrailing) {
+        Image(systemName: "plus.forwardslash.minus")
+          .font(.system(size: 13, weight: .medium))
+        if hasUncommittedChanges {
+          Circle()
+            .fill(.orange)
+            .frame(width: 6, height: 6)
+            .offset(x: 3, y: -3)
+            .accessibilityHidden(true)
+        }
+      }
+      .modifier(HeaderIconTintStyle(tint: hasUncommittedChanges ? .orange : .secondary))
+      .accessibilityLabel("Open diff")
+      .accessibilityValue(diffStatusAccessibilityValue)
+    }
+    .buttonStyle(.plain)
+    .help(openDiffHelpText)
+    .task(id: "\(sessionID)#\(workspacePath)#\(scenePhase == .active)") {
+      guard scenePhase == .active else { return }
+      await refreshUncommittedChangeCountLoop(worktreeURL: url)
+    }
+    .contextMenu {
+      Section("Open diff in") {
+        Button {
+          isQuickDiffPresented = true
+        } label: {
+          Label("Built-in Quick Diff (⌘⇧D)", systemImage: "plus.forwardslash.minus")
+        }
+        Divider()
+        ForEach(gitGuiPresets, id: \.self) { preset in
+          Button {
+            gitGuiApp = preset
+            openInGitGui(url)
+          } label: {
+            if preset == gitGuiApp {
+              Label(preset, systemImage: "checkmark")
+            } else {
+              Text(preset)
+            }
+          }
+        }
+        Divider()
+        Button("Set Custom App…") {
+          gitGuiAppDraft = gitGuiApp
+          isEditingGitGuiApp = true
+        }
+      }
+    }
+    .sheet(isPresented: $isQuickDiffPresented) {
+      QuickDiffSheet(
+        worktreeURL: url,
+        onDismiss: { isQuickDiffPresented = false }
+      )
+    }
+    .alert("Git GUI app", isPresented: $isEditingGitGuiApp) {
+      TextField("App name", text: $gitGuiAppDraft)
+      Button("Cancel", role: .cancel) {}
+      Button("Save") {
+        let trimmed = gitGuiAppDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { gitGuiApp = trimmed }
+      }
+    } message: {
+      Text("Name of the macOS app to launch (as it appears in /Applications). Used with `open -a`.")
+    }
+  }
+
+  private var hasUncommittedChanges: Bool {
+    (uncommittedChangeCount ?? 0) > 0
+  }
+
+  private var openDiffHelpText: String {
+    guard let uncommittedChangeCount else {
+      return "Open diff (⌘⇧D · right-click for external apps)"
+    }
+    guard uncommittedChangeCount > 0 else {
+      return "Open diff (working tree clean · ⌘⇧D · right-click for external apps)"
+    }
+    let noun = uncommittedChangeCount == 1 ? "change" : "changes"
+    return "Open diff (\(uncommittedChangeCount) uncommitted \(noun) · ⌘⇧D · right-click for external apps)"
+  }
+
+  private var diffStatusAccessibilityValue: String {
+    guard let uncommittedChangeCount else { return "Git status unknown" }
+    guard uncommittedChangeCount > 0 else { return "No uncommitted changes" }
+    let noun = uncommittedChangeCount == 1 ? "change" : "changes"
+    return "\(uncommittedChangeCount) uncommitted \(noun)"
+  }
+
+  private func refreshUncommittedChangeCountLoop(worktreeURL: URL) async {
+    while !Task.isCancelled {
+      await refreshUncommittedChangeCount(worktreeURL: worktreeURL)
+      do {
+        try await Task.sleep(for: Self.diffStatusRefreshInterval)
+      } catch {
+        return
+      }
+    }
+  }
+
+  private func refreshUncommittedChangeCount(worktreeURL: URL) async {
+    do {
+      let output = try await gitClient.statusPorcelain(worktreeURL)
+      guard !Task.isCancelled else { return }
+      let count = PorcelainStatusParser.parse(output).count
+      if uncommittedChangeCount != count {
+        uncommittedChangeCount = count
+      }
+    } catch {
+      guard !Task.isCancelled else { return }
+      if uncommittedChangeCount != nil {
+        uncommittedChangeCount = nil
+      }
+    }
   }
 }

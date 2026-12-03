@@ -42,6 +42,7 @@ struct CrackedGlassOverlay: View {
         drawImpactWeb(into: &context, size: size, rng: &rng)
       }
     }
+    .drawingGroup()
     .allowsHitTesting(false)
   }
 

@@ -151,7 +151,17 @@ nonisolated struct AgentSessionsKey: SharedKey {
     private let lock = NSLock()
     private var pendingValues: [URL: [AgentSession]] = [:]
     private var pendingContinuations: [URL: [SaveContinuation]] = [:]
+    private var lastSavedByDirectory: [URL: [UUID: AgentSession]] = [:]
     private var draining = false
+
+    func seedLoaded(_ sessions: [AgentSession], directory: URL) {
+      lock.lock()
+      defer { lock.unlock() }
+      lastSavedByDirectory[directory] = Dictionary(
+        sessions.map { ($0.id, $0) },
+        uniquingKeysWith: { first, _ in first }
+      )
+    }
 
     /// Returns `true` iff the caller should dispatch a drain task.
     /// Subsequent submissions that arrive while a drain is in flight
@@ -166,10 +176,17 @@ nonisolated struct AgentSessionsKey: SharedKey {
       return true
     }
 
+    struct SaveBatch {
+      let value: [AgentSession]
+      let previousByID: [UUID: AgentSession]?
+      let directory: URL
+      let continuations: [SaveContinuation]
+    }
+
     /// Pulls the next per-directory batch to encode + write. Returns `nil`
     /// when nothing is pending; the drain flag is reset in that case so a
     /// future `submit` will spin up a new drain task.
-    func takeBatch() -> (value: [AgentSession], directory: URL, continuations: [SaveContinuation])? {
+    func takeBatch() -> SaveBatch? {
       lock.lock()
       defer { lock.unlock() }
       guard let (directory, value) = pendingValues.first else {
@@ -177,9 +194,24 @@ nonisolated struct AgentSessionsKey: SharedKey {
         return nil
       }
       let conts = pendingContinuations[directory] ?? []
+      let previous = lastSavedByDirectory[directory]
       pendingValues[directory] = nil
       pendingContinuations[directory] = nil
-      return (value, directory, conts)
+      return SaveBatch(
+        value: value,
+        previousByID: previous,
+        directory: directory,
+        continuations: conts
+      )
+    }
+
+    func recordSaved(_ sessions: [AgentSession], directory: URL) {
+      lock.lock()
+      defer { lock.unlock() }
+      lastSavedByDirectory[directory] = Dictionary(
+        sessions.map { ($0.id, $0) },
+        uniquingKeysWith: { first, _ in first }
+      )
     }
   }
   private static let coalescer = SaveCoalescer()
@@ -197,9 +229,9 @@ nonisolated struct AgentSessionsKey: SharedKey {
     // most-recently-updated first). An undecodable session file is skipped,
     // never fatal.
     @Dependency(\.sessionStorageLocations) var locations
-    continuation.resume(
-      returning: SessionDirectoryStore.load(from: locations.directory)
-    )
+    let loaded = SessionDirectoryStore.load(from: locations.directory)
+    Self.coalescer.seedLoaded(loaded, directory: locations.directory)
+    continuation.resume(returning: loaded)
   }
 
   func subscribe(
@@ -225,6 +257,14 @@ nonisolated struct AgentSessionsKey: SharedKey {
     guard shouldDrain else { return }
     Self.saveQueue.async {
       while let batch = Self.coalescer.takeBatch() {
+        let nextByID = Dictionary(
+          batch.value.map { ($0.id, $0) },
+          uniquingKeysWith: { first, _ in first }
+        )
+        if batch.previousByID == nextByID {
+          for c in batch.continuations { c.resume() }
+          continue
+        }
         // Per-session atomic writes: only changed session files are rewritten,
         // dropped sessions' folders are removed. Removed sessions are recorded
         // to the crash-safety recovery store *before* their folders are
@@ -232,6 +272,7 @@ nonisolated struct AgentSessionsKey: SharedKey {
         SessionDirectoryStore.save(
           batch.value,
           to: batch.directory,
+          previousByID: batch.previousByID,
           recordRemovals: { removed in
             SessionRecoveryStore.recordRemovals(
               previous: removed,
@@ -240,13 +281,14 @@ nonisolated struct AgentSessionsKey: SharedKey {
             )
           }
         )
+        Self.coalescer.recordSaved(batch.value, directory: batch.directory)
         for c in batch.continuations { c.resume() }
         Task {
           if let summary = await Self.telemetry.recordEncode(
             payloadHash: batch.value.map(\.id).hashValue,
             sessionCount: batch.value.count
           ) {
-            Self.telemetryLogger.notice("\(summary, privacy: .public)")
+            Self.telemetryLogger.debug("\(summary, privacy: .public)")
           }
         }
       }
