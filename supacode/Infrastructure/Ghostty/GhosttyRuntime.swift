@@ -31,6 +31,11 @@ final class GhosttyRuntime {
   /// The reference link/color rules the live config was built with, so a
   /// catalog update that changes nothing visible doesn't reload ghostty.
   private var appliedReferenceRules = ""
+  /// Last terminal keystroke or scroll timestamp. Used to defer expensive
+  /// `reloadAppConfig()` calls until the user stops actively typing/scrolling
+  /// so background PR/Linear updates never freeze the active terminal mid-input.
+  private var lastUserInteractionAt: ContinuousClock.Instant?
+  private var deferredReferenceReloadTask: Task<Void, Never>?
   var onConfigChange: (() -> Void)?
 
   init() {
@@ -104,6 +109,7 @@ final class GhosttyRuntime {
   }
 
   isolated deinit {
+    deferredReferenceReloadTask?.cancel()
     let center = NotificationCenter.default
     for observer in observers {
       center.removeObserver(observer)
@@ -717,10 +723,22 @@ final class GhosttyRuntime {
   /// on a busy board, so colors may lag a PR's state by up to a minute.
   static let referenceReloadInterval: DispatchQueue.SchedulerTimeType.Stride = .seconds(60)
 
+  /// Quiet window after the last terminal keypress or scroll event before an
+  /// automated reference-rule config reload is allowed to block `@MainActor`.
+  static let referenceReloadQuietWindow: Duration = .seconds(5)
+
+  /// Called on terminal `keyDown` / `scrollWheel` (cheap monotonic timestamp)
+  /// so background PR/Linear catalog refreshes wait for an idle moment before
+  /// calling `ghostty_app_update_config`.
+  func noteUserInteraction() {
+    lastUserInteractionAt = .now
+  }
+
   /// Reload ghostty when the board learns something that changes the
   /// reference rules (a new repo, a ticket moving to review, a PR going
   /// green). Debounced, because PR fetches land in bursts, then throttled to
-  /// `referenceReloadInterval`.
+  /// `referenceReloadInterval`, and deferred while the user is actively
+  /// typing or scrolling in a terminal.
   private func observeReferenceCatalog() {
     @Shared(.terminalReferenceCatalog) var catalog
     referenceCatalogObservation = $catalog.publisher
@@ -729,14 +747,41 @@ final class GhosttyRuntime {
       .throttle(for: Self.referenceReloadInterval, scheduler: DispatchQueue.main, latest: true)
       .sink { [weak self] _ in
         MainActor.assumeIsolated {
-          guard let self else { return }
-          let rules = Self.currentReferenceRules()
-          guard rules != self.appliedReferenceRules else { return }
-          self.appliedReferenceRules = rules
-          Self.logger.info("Reference rules changed, reloading config (\(rules.utf8.count) bytes)")
-          self.reloadAppConfig()
+          self?.applyOrDeferReferenceReload()
         }
       }
+  }
+
+  private func applyOrDeferReferenceReload() {
+    let rules = Self.currentReferenceRules()
+    guard rules != appliedReferenceRules else { return }
+
+    if let lastInteraction = lastUserInteractionAt {
+      let elapsed = lastInteraction.duration(to: .now)
+      if elapsed < Self.referenceReloadQuietWindow {
+        let remaining = Self.referenceReloadQuietWindow - elapsed
+        deferredReferenceReloadTask?.cancel()
+        deferredReferenceReloadTask = Task { [weak self] in
+          do {
+            try await ContinuousClock().sleep(for: remaining)
+          } catch {
+            return
+          }
+          guard let self else { return }
+          await MainActor.run {
+            self.deferredReferenceReloadTask = nil
+            self.applyOrDeferReferenceReload()
+          }
+        }
+        return
+      }
+    }
+
+    deferredReferenceReloadTask?.cancel()
+    deferredReferenceReloadTask = nil
+    appliedReferenceRules = rules
+    Self.logger.info("Reference rules changed, reloading config (\(rules.utf8.count) bytes)")
+    reloadAppConfig()
   }
 
   /// Union of every repo's configured Linear team keys. The ghostty config is

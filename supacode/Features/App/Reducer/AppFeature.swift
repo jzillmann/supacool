@@ -135,6 +135,7 @@ struct AppFeature {
 
       case .scenePhaseChanged(let phase):
         state.scenePhase = phase
+        state.board.isAppActive = (phase == .active)
         switch phase {
         case .active:
           analyticsClient.capture("app_activated", nil)

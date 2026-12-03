@@ -776,4 +776,52 @@ struct PRPulseFeatureTests {
     sheet.workspaceQuery = pullRequest.headRefName
     return sheet
   }
+
+  @Test(.dependencies) func prPulseTickSkipsWhenAppIsInactive() async {
+    let fetched = LockIsolated<Int>(0)
+    var state = BoardFeature.State()
+    state.isAppActive = false
+    state.prPulseTargets = [
+      PRPulseTarget(repositoryID: "repo-1", rootPath: "/tmp/repo-1"),
+    ]
+    let store = TestStore(initialState: state) {
+      BoardFeature()
+    } withDependencies: {
+      $0.date = .constant(Self.fixedDate)
+      $0[GitClientDependency.self].remoteInfo = { _ in
+        fetched.withValue { $0 += 1 }
+        return GithubRemoteInfo(host: "github.com", owner: "acme", repo: "rocket")
+      }
+    }
+
+    await store.send(._runPRPulseTick)
+    #expect(fetched.value == 0)
+  }
+
+  @Test(.dependencies) func prPulseTickCapsConcurrentRepoFetches() async {
+    let fetchedRepos = LockIsolated<[String]>([])
+    var state = BoardFeature.State()
+    state.prPulseTargets = [
+      PRPulseTarget(repositoryID: "repo-1", rootPath: "/tmp/repo-1"),
+      PRPulseTarget(repositoryID: "repo-2", rootPath: "/tmp/repo-2"),
+      PRPulseTarget(repositoryID: "repo-3", rootPath: "/tmp/repo-3"),
+    ]
+    let store = TestStore(initialState: state) {
+      BoardFeature()
+    } withDependencies: {
+      $0.date = .constant(Self.fixedDate)
+      $0[GitClientDependency.self].remoteInfo = { url in
+        fetchedRepos.withValue { $0.append(url.lastPathComponent) }
+        return GithubRemoteInfo(host: "github.com", owner: "acme", repo: url.lastPathComponent)
+      }
+      $0[PRMonitorClient.self].fetchOpenPullRequests = { _, _ in [] }
+    }
+    store.exhaustivity = .off
+
+    await store.send(._runPRPulseTick)
+    await store.finish()
+
+    #expect(fetchedRepos.value.count == BoardFeature.prPulseConcurrencyCap)
+    #expect(Set(fetchedRepos.value) == Set(["repo-1", "repo-2"]))
+  }
 }

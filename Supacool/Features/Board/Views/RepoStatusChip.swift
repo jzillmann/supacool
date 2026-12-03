@@ -314,7 +314,8 @@ struct RepoStatusChip: View {
     }
 
     do {
-      let metadata = try await worktreeInventory.gitMetadata(worktreeURL, baseRef)
+      let fetch = worktreeInventory.gitStatusSummary ?? worktreeInventory.gitMetadata
+      let metadata = try await fetch(worktreeURL, baseRef)
       behindCount = metadata.aheadBehind?.behind
       aheadCount = metadata.aheadBehind?.ahead
       localChangeCount = metadata.uncommittedCount

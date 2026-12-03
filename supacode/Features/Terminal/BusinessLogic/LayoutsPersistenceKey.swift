@@ -6,6 +6,16 @@ nonisolated struct LayoutsKeyID: Hashable, Sendable {}
 
 nonisolated struct LayoutsKey: SharedKey {
   private static let logger = SupaLogger("Layouts")
+  private static let saveQueue = DispatchQueue(
+    label: "io.morethan.supacool.layouts",
+    qos: .utility
+  )
+
+  /// Blocks until all queued layout writes have landed on disk. Called on
+  /// `applicationWillTerminate` so quit-time layout snapshots aren't dropped.
+  static func flush() {
+    saveQueue.sync {}
+  }
 
   var id: LayoutsKeyID { LayoutsKeyID() }
 
@@ -46,14 +56,22 @@ nonisolated struct LayoutsKey: SharedKey {
     continuation: SaveContinuation
   ) {
     @Dependency(\.settingsFileStorage) var storage
-    do {
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-      let data = try encoder.encode(value)
-      try storage.save(data, SupacoolPaths.layoutsURL)
-      continuation.resume()
-    } catch {
-      continuation.resume(throwing: error)
+    @Dependency(\.context) var dependencyContext
+    let write: @Sendable () -> Void = {
+      do {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(value)
+        try storage.save(data, SupacoolPaths.layoutsURL)
+        continuation.resume()
+      } catch {
+        continuation.resume(throwing: error)
+      }
+    }
+    if dependencyContext == .live {
+      Self.saveQueue.async(execute: write)
+    } else {
+      write()
     }
   }
 }

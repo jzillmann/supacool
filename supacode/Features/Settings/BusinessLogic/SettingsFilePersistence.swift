@@ -80,6 +80,16 @@ nonisolated struct SettingsFileKeyID: Hashable, Sendable {
 }
 
 nonisolated struct SettingsFileKey: SharedKey {
+  private static let saveQueue = DispatchQueue(
+    label: "io.morethan.supacool.settings",
+    qos: .utility
+  )
+
+  /// Blocks until all queued settings writes have landed on disk.
+  static func flush() {
+    saveQueue.sync {}
+  }
+
   let url: URL
 
   init(url: URL? = nil) {
@@ -119,11 +129,21 @@ nonisolated struct SettingsFileKey: SharedKey {
 
   func save(_ value: SettingsFile, context _: SaveContext, continuation: SaveContinuation) {
     @Dependency(\.settingsFileStorage) var storage
-    do {
-      try save(value, storage: storage)
-      continuation.resume()
-    } catch {
-      continuation.resume(throwing: error)
+    @Dependency(\.context) var dependencyContext
+    let targetURL = url
+    let write: @Sendable () -> Void = {
+      do {
+        let data = try Self.makeEncoder().encode(value)
+        try storage.save(data, targetURL)
+        continuation.resume()
+      } catch {
+        continuation.resume(throwing: error)
+      }
+    }
+    if dependencyContext == .live {
+      Self.saveQueue.async(execute: write)
+    } else {
+      write()
     }
   }
 

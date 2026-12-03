@@ -45,7 +45,12 @@ extension BoardFeature {
     )
   }
 
+  /// Maximum number of repos PR Pulse refreshes concurrently on an automatic
+  /// periodic tick so large repo lists don't burst 2*R `gh pr list` calls at once.
+  nonisolated static let prPulseConcurrencyCap = 2
+
   func reduceRunPRRefreshTick(state: inout State) -> Effect<Action> {
+    guard state.isAppActive else { return .none }
     // Collect unique active PR refs across all sessions. `nil` refs
     // get resolved, and OPEN/DRAFT refs are re-checked so a PR that
     // was closed/merged externally does not stay green forever.
@@ -162,6 +167,7 @@ extension BoardFeature {
   }
 
   func reduceRunPRPulseTick(state: inout State) -> Effect<Action> {
+    guard state.isAppActive else { return .none }
     let due = Self.pickPRPulseDueTargets(
       targets: state.prPulseTargets,
       inFlight: state.prPulseInFlight,
@@ -170,9 +176,11 @@ extension BoardFeature {
       freshness: Self.prPulseFreshnessWindow,
       now: date.now
     )
-    guard !due.isEmpty else { return .none }
+    let availableSlots = max(0, Self.prPulseConcurrencyCap - state.prPulseInFlight.count)
+    let batch = Array(due.prefix(availableSlots))
+    guard !batch.isEmpty else { return .none }
     return .merge(
-      due.map { prPulseFetchEffect(target: $0, previous: state.prPulseSnapshots[$0.repositoryID]) }
+      batch.map { prPulseFetchEffect(target: $0, previous: state.prPulseSnapshots[$0.repositoryID]) }
     )
   }
 

@@ -355,6 +355,7 @@ struct TerminalSplitTreeAXContainer: NSViewRepresentable {
   let tree: SplitTree<GhosttySurfaceView>
   let activeSurfaceID: UUID?
   let unfocusedSplitOverlay: (fill: Color?, opacity: Double)
+  var paneBadgeVersion: [String] = []
   var paneBadge: ((UUID) -> AnyView?)?
   let action: (TerminalSplitTreeView.Operation) -> Void
 
@@ -368,7 +369,7 @@ struct TerminalSplitTreeAXContainer: NSViewRepresentable {
       tree: tree,
       activeSurfaceID: activeSurfaceID,
       unfocusedSplitOverlay: unfocusedSplitOverlay,
-      hasPaneBadge: paneBadge != nil,
+      paneBadgeVersion: paneBadgeVersion,
       rootView: {
         AnyView(
           TerminalSplitTreeView(
@@ -396,12 +397,13 @@ final class TerminalSplitAXContainerView: NSView {
   private var lastActiveSurfaceID: UUID?
   private var lastOverlayOpacity: Double?
   private var lastOverlayHasFill: Bool?
+  private var lastPaneBadgeVersion: [String]?
 
   func update(
     tree: SplitTree<GhosttySurfaceView>,
     activeSurfaceID: UUID?,
     unfocusedSplitOverlay: (fill: Color?, opacity: Double),
-    hasPaneBadge: Bool,
+    paneBadgeVersion: [String],
     rootView: () -> AnyView,
     panes: [GhosttySurfaceView]
   ) {
@@ -412,12 +414,13 @@ final class TerminalSplitAXContainerView: NSView {
       || lastActiveSurfaceID != activeSurfaceID
       || lastOverlayOpacity != unfocusedSplitOverlay.opacity
       || lastOverlayHasFill != overlayHasFill
+    let badgesChanged = lastPaneBadgeVersion != paneBadgeVersion
     if let hostingView {
       // Only replace the type-erased `AnyView` root when the split tree,
-      // active surface, overlay config, or per-pane badge closure actually
-      // requires a refresh — avoids tearing through the nested SwiftUI tree
-      // on unrelated parent re-renders.
-      if structureChanged || hasPaneBadge {
+      // active surface, overlay config, or per-pane badge state actually
+      // changed — avoids tearing through the nested SwiftUI tree on
+      // unrelated parent re-renders.
+      if structureChanged || badgesChanged {
         hostingView.rootView = rootView()
       }
     } else {
@@ -437,6 +440,7 @@ final class TerminalSplitAXContainerView: NSView {
     lastActiveSurfaceID = activeSurfaceID
     lastOverlayOpacity = unfocusedSplitOverlay.opacity
     lastOverlayHasFill = overlayHasFill
+    lastPaneBadgeVersion = paneBadgeVersion
 
     let newPaneIDs = panes.map(\.id)
     if newPaneIDs != lastPaneIDs {

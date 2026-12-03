@@ -16,6 +16,10 @@ struct SingleSessionTerminalView: View {
   let worktree: Worktree
   let tabID: TerminalTabID
   let manager: WorktreeTerminalManager
+  /// Equatable token describing the current per-pane badge state so
+  /// `TerminalSplitAXContainerView` skips `hostingView.rootView = AnyView(...)`
+  /// when unrelated header/board state re-renders the parent view.
+  var paneBadgeVersion: [String] = []
   /// Optional per-pane chip (agent icon + activity dot) rendered on each
   /// split leaf. Nil result = no chip for that surface.
   var paneBadge: ((UUID) -> AnyView?)?
@@ -36,6 +40,7 @@ struct SingleSessionTerminalView: View {
           tree: state.splitTree(for: tabID),
           activeSurfaceID: state.activeSurfaceID(for: tabID),
           unfocusedSplitOverlay: unfocusedSplitOverlay,
+          paneBadgeVersion: paneBadgeVersion,
           paneBadge: paneBadge
         ) { operation in
           state.performSplitOperation(operation, in: tabID)

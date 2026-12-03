@@ -196,6 +196,13 @@ final class WorktreeTerminalManager {
   /// interrupt hint. Past `screenWorkingQuietTickLimit` the tab drops out of
   /// the working-screen scan until a hook or a submit wakes it.
   @ObservationIgnored private var screenWorkingQuietTicks: [UUID: Int] = [:]
+  /// Per-tab debounced transcript snapshot tasks so rapid busy→idle→busy tool
+  /// flaps coalesce into one scrollback read after the turn settles.
+  @ObservationIgnored private var pendingTranscriptSnapshotTasks: [UUID: Task<Void, Never>] = [:]
+  /// Tracks whether Supacool is the active app (only updated in production via
+  /// NSApplication notifications) so background polling backs off when hidden.
+  @ObservationIgnored private var isAppActive = true
+  @ObservationIgnored private var appActivityObservers: [NSObjectProtocol] = []
   /// Per-tab one-shot timer that snapshots the surface and writes a
   /// synthetic lifecycle event when no agent hook lands within
   /// `firstHookDeadmanDelay`. Cancelled the moment any hook is observed
@@ -223,6 +230,7 @@ final class WorktreeTerminalManager {
   @Shared(.agentSessions) private var agentSessions: [AgentSession]
   var selectedWorktreeID: Worktree.ID?
   var saveLayoutSnapshot: ((Worktree.ID, TerminalLayoutSnapshot?) -> Void)?
+  var saveLayoutSnapshotsBatch: (([Worktree.ID: TerminalLayoutSnapshot?]) -> Void)?
   var loadLayoutSnapshot: ((Worktree.ID) -> TerminalLayoutSnapshot?)?
   var loadSavedLayoutSnapshot: ((Worktree.ID) -> TerminalLayoutSnapshot?)?
 
@@ -273,6 +281,9 @@ final class WorktreeTerminalManager {
     if startPromptScreenScanning {
       startAwaitingInputPromptScreenScanning()
     }
+    if ownedProcessTracker != nil {
+      installAppActivityObservers()
+    }
     let resolvedServer = socketServer ?? AgentHookSocketServer()
     guard resolvedServer.socketPath != nil else {
       self.socketServer = nil
@@ -281,6 +292,57 @@ final class WorktreeTerminalManager {
     }
     self.socketServer = resolvedServer
     configureSocketServer(resolvedServer)
+  }
+
+  private func installAppActivityObservers() {
+    let center = NotificationCenter.default
+    appActivityObservers.append(
+      center.addObserver(
+        forName: NSApplication.didBecomeActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.isAppActive = true
+        }
+      }
+    )
+    appActivityObservers.append(
+      center.addObserver(
+        forName: NSApplication.didResignActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.isAppActive = false
+        }
+      }
+    )
+  }
+
+  private func scheduleTranscriptSnapshot(
+    worktreeID: Worktree.ID,
+    tabID: TerminalTabID
+  ) {
+    let rawTabID = tabID.rawValue
+    pendingTranscriptSnapshotTasks.removeValue(forKey: rawTabID)?.cancel()
+    pendingTranscriptSnapshotTasks[rawTabID] = Task { [weak self] in
+      do {
+        try await ContinuousClock().sleep(for: .milliseconds(150))
+      } catch {
+        return
+      }
+      guard let self else { return }
+      await MainActor.run {
+        self.pendingTranscriptSnapshotTasks[rawTabID] = nil
+        guard let state = self.states[worktreeID],
+          !state.isTabBusy(tabID),
+          let fullText = state.readScreenContents(tabID: tabID, scope: .surface),
+          !fullText.isEmpty
+        else { return }
+        TranscriptRecorder.shared.snapshotOutput(tabID: tabID, fullText: fullText)
+      }
+    }
   }
 
   private func configureSocketServer(_ server: AgentHookSocketServer) {
@@ -342,16 +404,14 @@ final class WorktreeTerminalManager {
         pid: pid,
         active: active
       )
-      // Supacool transcript: when the agent reports going idle, snapshot
-      // the full surface (visible + scrollback) into the per-session
-      // transcript file. The recorder dedupes against its last snapshot,
-      // so this is safe to call on every idle hook.
-      if !active {
-        if let fullText = state.readScreenContents(tabID: wrappedTabID, scope: .surface),
-          !fullText.isEmpty
-        {
-          TranscriptRecorder.shared.snapshotOutput(tabID: wrappedTabID, fullText: fullText)
-        }
+      // Supacool transcript: when the agent reports going idle, coalesce the
+      // full-surface scrollback read by 150 ms (cancelled if busy resumes) so
+      // rapid tool-call flaps don't repeatedly lock Ghostty's renderer mutex
+      // on `@MainActor`.
+      if active {
+        self?.pendingTranscriptSnapshotTasks.removeValue(forKey: tabID)?.cancel()
+      } else {
+        self?.scheduleTranscriptSnapshot(worktreeID: decoded, tabID: wrappedTabID)
       }
     }
   }
@@ -1577,13 +1637,39 @@ final class WorktreeTerminalManager {
   }
 
   func saveAllLayoutSnapshots() {
+    let sessionIDByTabID = buildSessionIDByTabID()
+    if let saveLayoutSnapshotsBatch {
+      var batch: [Worktree.ID: TerminalLayoutSnapshot?] = [:]
+      batch.reserveCapacity(states.count)
+      for (id, state) in states {
+        batch[id] = captureLayoutSnapshotWithSessionIDs(
+          from: state,
+          sessionIDByTabID: sessionIDByTabID
+        )
+      }
+      saveLayoutSnapshotsBatch(batch)
+      return
+    }
     guard let saveLayoutSnapshot else {
       assertionFailure("saveLayoutSnapshot closure not configured.")
       return
     }
     for (id, state) in states {
-      saveLayoutSnapshot(id, captureLayoutSnapshotWithSessionIDs(from: state))
+      saveLayoutSnapshot(
+        id,
+        captureLayoutSnapshotWithSessionIDs(from: state, sessionIDByTabID: sessionIDByTabID)
+      )
     }
+  }
+
+  private func buildSessionIDByTabID() -> [UUID: UUID] {
+    var map: [UUID: UUID] = [:]
+    for session in agentSessions {
+      for terminal in session.terminals {
+        map[terminal.id] = session.id
+      }
+    }
+    return map
   }
 
   /// Wraps `WorktreeTerminalState.captureLayoutSnapshot()` and stamps each
@@ -1592,16 +1678,14 @@ final class WorktreeTerminalManager {
   /// Tabs whose UUID matches no session's terminals (worktree-mode tabs)
   /// keep `sessionID == nil`.
   private func captureLayoutSnapshotWithSessionIDs(
-    from state: WorktreeTerminalState
+    from state: WorktreeTerminalState,
+    sessionIDByTabID: [UUID: UUID]? = nil
   ) -> TerminalLayoutSnapshot? {
     guard let snapshot = state.captureLayoutSnapshot() else { return nil }
-    let sessions = agentSessions
+    let map = sessionIDByTabID ?? buildSessionIDByTabID()
     let enrichedTabs = snapshot.tabs.map { tab -> TerminalLayoutSnapshot.TabSnapshot in
       guard let tabID = tab.id else { return tab }
-      let sessionID = sessions.first(where: { session in
-        session.terminals.contains(where: { $0.id == tabID })
-      })?.id
-      return tab.withSessionID(sessionID)
+      return tab.withSessionID(map[tabID])
     }
     return TerminalLayoutSnapshot(tabs: enrichedTabs, selectedTabIndex: snapshot.selectedTabIndex)
   }
@@ -2218,8 +2302,13 @@ final class WorktreeTerminalManager {
     let awaitingInputActivityPollInterval = self.awaitingInputActivityPollInterval
     awaitingInputPromptScanTask = Task { [weak self, sleep, awaitingInputActivityPollInterval] in
       while !Task.isCancelled {
+        let interval = await MainActor.run { [weak self] in
+          (self?.isAppActive ?? true)
+            ? awaitingInputActivityPollInterval
+            : awaitingInputActivityPollInterval * 5
+        }
         do {
-          try await sleep(awaitingInputActivityPollInterval)
+          try await sleep(interval)
         } catch {
           return
         }
@@ -2249,10 +2338,31 @@ final class WorktreeTerminalManager {
   // not — a turn spent thinking emits no busy hook at all — so hooked agent
   // tabs are now scanned for the interrupt hint whenever they are not
   // hook-busy. The awaiting-*prompt* fallback below stays hookless-only.
+  private var hasAwaitingInputTrackingState: Bool {
+    !awaitingInputByTab.isEmpty
+      || !deferredWorkByTab.isEmpty
+      || !agentPIDByTab.isEmpty
+      || !optimisticBusyByTab.isEmpty
+      || !screenWorkingByTab.isEmpty
+      || !screenWorkingQuietTicks.isEmpty
+      || !awaitingInputPromptCandidates.isEmpty
+  }
+
   private func sampleAwaitingInputPromptScreens() async {
     await tickAgentPIDSweepIfNeeded()
     await tickOwnedProcessRefreshIfNeeded()
+
+    // Snapshot the tab list up-front so we can bail out immediately on an
+    // empty/detached board without building three session-ID sets every second.
+    let snapshot: [(Worktree.ID, TerminalTabID)] = states.flatMap { worktreeID, state in
+      state.tabManager.tabs.map { (worktreeID, $0.id) }
+    }
+    if snapshot.isEmpty && !hasAwaitingInputTrackingState {
+      return
+    }
+
     var openTabIDs = Set<UUID>()
+    openTabIDs.reserveCapacity(snapshot.count)
 
     // Tabs that have ever received a hook event. Their awaiting state comes
     // from the hook layer, so they are excluded from the prompt fallback.
@@ -2276,12 +2386,6 @@ final class WorktreeTerminalManager {
         session.parked ? session.terminals.map(\.id) : []
       }
     )
-
-    // Snapshot the tab list up-front so the iteration is stable across
-    // yields — tabs added or removed mid-scan get picked up next tick.
-    let snapshot: [(Worktree.ID, TerminalTabID)] = states.flatMap { worktreeID, state in
-      state.tabManager.tabs.map { (worktreeID, $0.id) }
-    }
 
     for (worktreeID, tabID) in snapshot {
       let rawTabID = tabID.rawValue
@@ -2393,6 +2497,7 @@ final class WorktreeTerminalManager {
       awaitingInputActivityTasks.removeValue(forKey: tabID)?.cancel()
       awaitingInputDebounceTasks.removeValue(forKey: tabID)?.cancel()
       deferredWorkExpiryTasks.removeValue(forKey: tabID)?.cancel()
+      pendingTranscriptSnapshotTasks.removeValue(forKey: tabID)?.cancel()
       awaitingInputPromptCandidates.removeValue(forKey: tabID)
       optimisticBusyExpiryTasks.removeValue(forKey: tabID)?.cancel()
       optimisticBusyByTab.removeValue(forKey: tabID)
@@ -2440,7 +2545,7 @@ final class WorktreeTerminalManager {
   /// tests). Refresh is non-destructive; actual termination happens
   /// only via `releaseOwnedProcesses(forWorktreePath:)`.
   private func tickOwnedProcessRefreshIfNeeded() async {
-    guard let ownedProcessTracker else { return }
+    guard let ownedProcessTracker, isAppActive else { return }
     ownedProcessRefreshTickCount &+= 1
     let ticksPerRefresh = max(
       1,

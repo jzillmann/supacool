@@ -47,6 +47,8 @@ final class SupacoolAppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillTerminate(_ notification: Notification) {
     terminalManager?.saveAllLayoutSnapshots()
+    LayoutsKey.flush()
+    SettingsFileKey.flush()
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -286,6 +288,22 @@ struct SupacoolApp: App {
           dict[worktreeID] = snapshot
         } else {
           dict.removeValue(forKey: worktreeID)
+        }
+      }
+    }
+    terminalManager.saveLayoutSnapshotsBatch = { batch in
+      @Shared(.layouts) var layouts: [String: TerminalLayoutSnapshot] = [:]
+      let hasChange = batch.contains { worktreeID, snapshot in
+        layouts[worktreeID] != snapshot
+      }
+      guard hasChange else { return }
+      $layouts.withLock { dict in
+        for (worktreeID, snapshot) in batch {
+          if let snapshot {
+            dict[worktreeID] = snapshot
+          } else {
+            dict.removeValue(forKey: worktreeID)
+          }
         }
       }
     }

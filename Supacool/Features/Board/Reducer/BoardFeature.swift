@@ -260,6 +260,10 @@ struct BoardFeature {
     /// modifier — subsequent dispatches are no-ops.
     var prRefreshSchedulerStarted: Bool = false
 
+    /// Updated from `AppFeature.scenePhaseChanged` so periodic PR/Linear
+    /// background pollers pause while Supacool is inactive/backgrounded.
+    var isAppActive: Bool = true
+
     // MARK: Terminal references (ticket/PR tint + hover in terminal text)
 
     /// Linear issues for the ticket ids sessions reference, keyed by
@@ -2780,6 +2784,7 @@ struct BoardFeature {
         return reducePRPulseRefreshRequested(state: &state)
 
       case ._runPRPulseTick:
+        guard state.isAppActive else { return .none }
         return .merge(reduceRunPRPulseTick(state: &state), refreshTerminalTickets(state: &state))
 
       case ._terminalTicketsLoaded(let attempted, let issues):

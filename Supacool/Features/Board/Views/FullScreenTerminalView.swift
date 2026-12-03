@@ -155,12 +155,6 @@ struct FullScreenTerminalView: View {
   /// (or Fork, GitUp, SourceTree, etc.) until we surface a proper setting.
   @AppStorage("supacool.gitGuiApp") private var gitGuiApp: String = "Fork"
 
-  /// Cached Linear inbox records, used to hover-preview a session's ticket
-  /// chip (title + markdown description) without leaving the terminal. Only
-  /// the open full-screen view subscribes — board cards don't, to keep the
-  /// inbox out of every card's update path.
-  @Shared(.linearInbox) private var inboxTickets: [String: [LinearTicket]] = [:]
-
   /// Toggles the "Set Custom…" alert for overriding `gitGuiApp`.
   @State private var isEditingGitGuiApp: Bool = false
   @State private var gitGuiAppDraft: String = ""
@@ -595,7 +589,8 @@ struct FullScreenTerminalView: View {
   @ViewBuilder
   private func referenceChips(_ parts: SessionReferenceSummaryChips.Parts) -> some View {
     if !session.references.isEmpty {
-      SessionReferenceSummaryChips(
+      FullScreenReferenceChipsHost(
+        repositoryID: session.repositoryID,
         references: session.references,
         onPullRequestsPopoverOpened: onReferencesPopoverOpened,
         onRefreshPullRequests: onRefreshPullRequests,
@@ -604,9 +599,7 @@ struct FullScreenTerminalView: View {
         prReferenceSnapshots: prReferenceSnapshots,
         actionablePullRequestKey: actionablePullRequestKey,
         pullRequestOwnership: pullRequestOwnership,
-        ticketPreviewSource: inboxTickets[session.repositoryID] ?? [],
-        parts: parts,
-        foldsRelatedTicketsIntoPreview: true
+        parts: parts
       )
     }
   }
@@ -954,6 +947,25 @@ struct FullScreenTerminalView: View {
     }
   }
 
+  /// Equatable token capturing every piece of state that affects per-pane
+  /// badge rendering so `TerminalSplitAXContainerView` skips replacing
+  /// `hostingView.rootView = AnyView(...)` when unrelated header state changes.
+  private var paneBadgeVersion: [String] {
+    var tokens: [String] = [
+      activeTerminalID.uuidString,
+      terminalMenuSurfaceID?.uuidString ?? "",
+      session.autoObserver ? "1" : "0",
+      session.autoObserverPrompt,
+    ]
+    for terminal in session.terminals where terminal.role == .agent {
+      let activity = liveActivity(for: terminal)
+      tokens.append(
+        "\(terminal.id):\(terminal.hostTabID?.uuidString ?? ""):\(terminal.agent?.id ?? ""):\(activity)"
+      )
+    }
+    return tokens
+  }
+
   /// Resolve the chip shown on a split leaf: an adopted agent pane's own
   /// terminal, or — on the tab's creation surface (single leaf for legacy
   /// tabs) — the active tab terminal when it runs an agent. Plain shell
@@ -1221,6 +1233,7 @@ struct FullScreenTerminalView: View {
           worktree: worktree,
           tabID: TerminalTabID(rawValue: activeTerminalID),
           manager: terminalManager,
+          paneBadgeVersion: paneBadgeVersion,
           paneBadge: { surfaceID in paneBadgeView(for: surfaceID) }
         )
         .id(activeTerminalID)
@@ -1630,5 +1643,40 @@ private struct FullScreenDiffButton: View {
         uncommittedChangeCount = nil
       }
     }
+  }
+}
+
+/// Leaf host for `SessionReferenceSummaryChips` in the full-screen header.
+/// Owns `@Shared(.linearInbox)` so inbox refreshes only re-evaluate the
+/// ticket chip instead of invalidating `FullScreenTerminalView` and its live
+/// terminal container.
+private struct FullScreenReferenceChipsHost: View {
+  let repositoryID: String
+  let references: [SessionReference]
+  let onPullRequestsPopoverOpened: (() -> Void)?
+  let onRefreshPullRequests: (() -> Void)?
+  let isRefreshingPullRequests: Bool
+  let onRemoveReference: ((SessionReference) -> Void)?
+  let prReferenceSnapshots: [String: PullRequestSnapshot]
+  let actionablePullRequestKey: String?
+  let pullRequestOwnership: PullRequestOwnershipChipContext
+  let parts: SessionReferenceSummaryChips.Parts
+
+  @Shared(.linearInbox) private var inboxTickets: [String: [LinearTicket]] = [:]
+
+  var body: some View {
+    SessionReferenceSummaryChips(
+      references: references,
+      onPullRequestsPopoverOpened: onPullRequestsPopoverOpened,
+      onRefreshPullRequests: onRefreshPullRequests,
+      isRefreshingPullRequests: isRefreshingPullRequests,
+      onRemoveReference: onRemoveReference,
+      prReferenceSnapshots: prReferenceSnapshots,
+      actionablePullRequestKey: actionablePullRequestKey,
+      pullRequestOwnership: pullRequestOwnership,
+      ticketPreviewSource: inboxTickets[repositoryID] ?? [],
+      parts: parts,
+      foldsRelatedTicketsIntoPreview: true
+    )
   }
 }

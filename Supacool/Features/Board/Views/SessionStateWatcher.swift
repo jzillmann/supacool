@@ -1,4 +1,145 @@
+import ComposableArchitecture
 import SwiftUI
+
+/// Single fleet-wide hidden observer replacing N per-session SwiftUI watcher
+/// views. Lives as an isolated leaf view under `BoardRootView` so observing
+/// `terminalManager` busy/awaiting state across all sessions never invalidates
+/// `BoardRootView.body` or `FullScreenTerminalView.body`, and shares a single
+/// `BoardSessionClassifier` / `PullRequestOwnershipIndex` across all sessions.
+struct SessionFleetStateWatcher: View {
+  let store: StoreOf<BoardFeature>
+  let terminalManager: WorktreeTerminalManager
+  let repositories: IdentifiedArrayOf<Repository>
+  let worktreeInfoByID: [Worktree.ID: WorktreeInfoEntry]
+
+  @State private var previous: [AgentSession.ID: WatchedSession] = [:]
+
+  private struct WatchedSession: Equatable {
+    let isBusy: Bool
+    let busyByTerminal: [UUID: Bool]
+    let status: BoardSessionStatus
+    let tabExists: Bool
+    let isPriority: Bool
+  }
+
+  private var currentSnapshot: [AgentSession.ID: WatchedSession] {
+    let sessions = store.sessions
+    guard !sessions.isEmpty else { return [:] }
+    let classifier = BoardSessionClassifier(
+      terminalManager: terminalManager,
+      prReferenceSnapshots: store.state.prReferenceSnapshots,
+      reinitializingSessionIDs: store.reinitializingSessionIDs,
+      repositories: repositories,
+      worktreeInfoByID: worktreeInfoByID,
+      allSessions: sessions
+    )
+    var snapshot: [AgentSession.ID: WatchedSession] = [:]
+    snapshot.reserveCapacity(sessions.count)
+    for session in sessions {
+      let tabExists = terminalManager.sessionTabExists(
+        worktreeID: session.worktreeID,
+        tabID: TerminalTabID(rawValue: session.id)
+      )
+      let isBusy: Bool
+      let busyByTerminal: [UUID: Bool]
+      if tabExists {
+        isBusy = terminalManager.isSessionBusy(for: session)
+        var perTerminal: [UUID: Bool] = [:]
+        perTerminal.reserveCapacity(session.busyTrackedTerminals.count)
+        for terminal in session.busyTrackedTerminals {
+          if terminal.hostTabID != nil {
+            perTerminal[terminal.id] = terminalManager.isAgentSurfaceBusy(
+              worktreeID: session.worktreeID,
+              surfaceID: terminal.id
+            )
+          } else {
+            perTerminal[terminal.id] = terminalManager.isAgentBusy(
+              worktreeID: session.worktreeID,
+              tabID: TerminalTabID(rawValue: terminal.id)
+            )
+          }
+        }
+        busyByTerminal = perTerminal
+      } else {
+        isBusy = false
+        busyByTerminal = [:]
+      }
+      snapshot[session.id] = WatchedSession(
+        isBusy: isBusy,
+        busyByTerminal: busyByTerminal,
+        status: classifier.classify(session),
+        tabExists: tabExists,
+        isPriority: session.isPriority
+      )
+    }
+    return snapshot
+  }
+
+  var body: some View {
+    let snapshot = currentSnapshot
+    Color.clear
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+      .onAppear {
+        reconcile(next: snapshot, isInitialMount: true)
+      }
+      .onChange(of: snapshot) { _, next in
+        reconcile(next: next, isInitialMount: false)
+      }
+  }
+
+  private func reconcile(next: [AgentSession.ID: WatchedSession], isInitialMount: Bool) {
+    let prior = previous
+    previous = next
+
+    let sessionsByID: [AgentSession.ID: AgentSession] =
+      isInitialMount
+      ? Dictionary(store.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+      : [:]
+
+    for (id, current) in next {
+      guard let old = prior[id] else {
+        // Newly mounted or newly created session.
+        store.send(.sessionTabPresenceObserved(id: id, exists: current.tabExists))
+        store.send(.sessionStatusObserved(id: id, status: current.status))
+        if let session = sessionsByID[id] ?? store.sessions.first(where: { $0.id == id }) {
+          for terminal in session.busyTrackedTerminals {
+            if let liveBusy = current.busyByTerminal[terminal.id], terminal.lastKnownBusy != liveBusy {
+              store.send(.updateSessionBusyState(id: id, terminalID: terminal.id, busy: liveBusy))
+            }
+          }
+        }
+        continue
+      }
+
+      if old.isBusy && !current.isBusy {
+        store.send(.markSessionCompletedOnce(id: id))
+        store.send(.cardAppeared(id: id))
+        store.send(.autoObserverTriggered(id: id))
+      }
+
+      if old.busyByTerminal != current.busyByTerminal {
+        for (terminalID, busy) in current.busyByTerminal where old.busyByTerminal[terminalID] != busy {
+          store.send(.updateSessionBusyState(id: id, terminalID: terminalID, busy: busy))
+        }
+      }
+
+      if old.status != current.status {
+        store.send(.sessionStatusObserved(id: id, status: current.status))
+        if old.status != .awaitingInput && current.status == .awaitingInput {
+          store.send(.autoObserverTriggered(id: id))
+        }
+        if current.isPriority, SessionStateWatcher.didTerminate(from: old.status, to: current.status) {
+          store.send(.prioritySessionTerminated(id: id, status: current.status))
+        }
+      }
+
+      if old.tabExists != current.tabExists {
+        store.send(.sessionTabPresenceObserved(id: id, exists: current.tabExists))
+      }
+    }
+  }
+}
 
 /// Hidden per-session observer that watches busy/status transitions and
 /// forwards them to the BoardFeature reducer. Lives at the BoardRootView
@@ -98,7 +239,7 @@ struct SessionStateWatcher: View {
       }
   }
 
-  private static func didTerminate(
+  static func didTerminate(
     from oldValue: BoardSessionStatus,
     to newValue: BoardSessionStatus
   ) -> Bool {

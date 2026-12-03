@@ -1108,39 +1108,16 @@ struct BoardRootView: View {
     footprintStore = created
   }
 
-  /// One hidden watcher per session, regardless of which mode (board or
-  /// full-screen) is currently rendered. Forwards busy/status edges to
-  /// the reducer so auto-observer triggers fire even while the cards
-  /// are torn down inside a focused session.
+  /// Single isolated fleet watcher (replaces N per-session views) so busy/status
+  /// edges keep firing while full-screen without invalidating `BoardRootView.body`.
   @ViewBuilder
   private var sessionStateWatchers: some View {
-    ForEach(store.sessions) { session in
-      SessionStateWatcher(
-        session: session,
-        terminalManager: terminalManager,
-        classify: { classify($0) },
-        onBusyStateChange: { terminalID, newBusy in
-          store.send(.updateSessionBusyState(id: session.id, terminalID: terminalID, busy: newBusy))
-        },
-        onBusyToIdleTransition: {
-          store.send(.markSessionCompletedOnce(id: session.id))
-          store.send(.cardAppeared(id: session.id))
-          store.send(.autoObserverTriggered(id: session.id))
-        },
-        onAwaitingInputEntered: {
-          store.send(.autoObserverTriggered(id: session.id))
-        },
-        onPriorityTermination: { status in
-          store.send(.prioritySessionTerminated(id: session.id, status: status))
-        },
-        onStatusObserved: { status in
-          store.send(.sessionStatusObserved(id: session.id, status: status))
-        },
-        onTabPresenceObserved: { exists in
-          store.send(.sessionTabPresenceObserved(id: session.id, exists: exists))
-        }
-      )
-    }
+    SessionFleetStateWatcher(
+      store: store,
+      terminalManager: terminalManager,
+      repositories: repositories,
+      worktreeInfoByID: worktreeInfoByID
+    )
   }
 
 }

@@ -58,6 +58,32 @@ nonisolated struct WorktreeInventoryClient: Sendable {
   /// fresh clone before `git remote set-head origin --auto`); callers
   /// fall back to a hardcoded best-guess.
   var defaultBranchRef: @Sendable (_ repoRoot: URL) async throws -> String
+
+  /// Lighter variant of `gitMetadata` that skips `git log -1` (used by
+  /// `RepoStatusChip`, which only displays ahead/behind and dirty count).
+  /// Optional so test mocks that only populate `gitMetadata` fall back cleanly.
+  var gitStatusSummary:
+    (@Sendable (_ worktreePath: URL, _ baseRef: String) async throws -> WorktreeInventoryGitMetadata)?
+
+  init(
+    list: @escaping @Sendable (_ repoRoot: URL) async throws -> [GitWtWorktreeEntry],
+    listFolders: @escaping @Sendable (_ baseDirectory: URL) async throws -> [URL],
+    measure: @escaping @Sendable (_ path: URL) async throws -> UInt64,
+    gitMetadata:
+      @escaping @Sendable (_ path: URL, _ baseRef: String) async throws -> WorktreeInventoryGitMetadata,
+    diffStat: @escaping @Sendable (_ path: URL, _ baseRef: String) async throws -> String,
+    defaultBranchRef: @escaping @Sendable (_ repoRoot: URL) async throws -> String,
+    gitStatusSummary:
+      (@Sendable (_ worktreePath: URL, _ baseRef: String) async throws -> WorktreeInventoryGitMetadata)? = nil
+  ) {
+    self.list = list
+    self.listFolders = listFolders
+    self.measure = measure
+    self.gitMetadata = gitMetadata
+    self.diffStat = diffStat
+    self.defaultBranchRef = defaultBranchRef
+    self.gitStatusSummary = gitStatusSummary
+  }
 }
 
 /// Bundled result of the three cheap per-row git calls. Any field can be
@@ -86,11 +112,10 @@ extension WorktreeInventoryClient: DependencyKey {
     let env = URL(fileURLWithPath: "/usr/bin/env")
     return WorktreeInventoryClient(
       list: { repoRoot in
-        let output = try await shell.runLogin(
+        let output = try await shell.run(
           env,
           ["git", "-C", repoRoot.path(percentEncoded: false), "worktree", "list", "--porcelain"],
-          nil,
-          log: false
+          nil
         )
         return parseWorktreePorcelain(output.stdout)
       },
@@ -145,6 +170,15 @@ extension WorktreeInventoryClient: DependencyKey {
           throw DefaultBranchUnresolvable()
         }
         return trimmed
+      },
+      gitStatusSummary: { path, baseRef in
+        await fetchGitMetadata(
+          shell: shell,
+          env: env,
+          path: path,
+          baseRef: baseRef,
+          includeLastCommit: false
+        )
       }
     )
   }
@@ -221,7 +255,8 @@ private nonisolated func fetchGitMetadata(
   shell: ShellClient,
   env: URL,
   path: URL,
-  baseRef: String
+  baseRef: String,
+  includeLastCommit: Bool = true
 ) async -> WorktreeInventoryGitMetadata {
   var metadata = WorktreeInventoryGitMetadata()
   let repoPath = path.path(percentEncoded: false)
@@ -229,14 +264,16 @@ private nonisolated func fetchGitMetadata(
   // Log: %H (full sha), %cI (committer date ISO-8601 strict), %s
   // (subject). Separated by \x1f so subjects containing tabs or
   // pipes don't confuse the parser.
-  if let out = try? await shell.run(
-    env,
-    [
-      "git", "-C", repoPath, "log", "-1",
-      "--format=%H%x1f%cI%x1f%s",
-    ],
-    nil
-  ) {
+  if includeLastCommit,
+    let out = try? await shell.run(
+      env,
+      [
+        "git", "-C", repoPath, "log", "-1",
+        "--format=%H%x1f%cI%x1f%s",
+      ],
+      nil
+    )
+  {
     metadata.lastCommit = parseLastCommit(out.stdout)
   }
 
