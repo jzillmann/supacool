@@ -20,7 +20,7 @@ struct CodexHookPayloadTests {
     #expect(group.objectValue?["matcher"]?.stringValue == "Bash")
     let hooks = group.objectValue?["hooks"]?.arrayValue ?? []
     let commands = hooks.compactMap { $0.objectValue?["command"]?.stringValue }
-    #expect(commands == [AgentHookSettingsCommand.busyCommand(active: true)])
+    #expect(commands == [CodexHookSettings.daemonGuard + AgentHookSettingsCommand.busyCommand(active: true)])
   }
 
   @Test func existingCodexProgressEventsStillPresent() throws {
@@ -39,11 +39,37 @@ struct CodexHookPayloadTests {
     }
     let hooks = group.objectValue?["hooks"]?.arrayValue ?? []
     let commands = hooks.compactMap { $0.objectValue?["command"]?.stringValue }
-    #expect(commands == [AgentHookSettingsCommand.notificationCommand(agent: "codex")])
+    #expect(commands == [CodexHookSettings.daemonGuard + AgentHookSettingsCommand.notificationCommand(agent: "codex")])
   }
 
   @Test func notificationPayloadRetainsStopForwarder() throws {
     let groups = try CodexHookSettings.notificationHookGroupsByEvent()
     #expect(groups["Stop"] != nil)
+  }
+
+  // MARK: - Daemon guard.
+
+  /// Hooks run inside Codex's shared app-server daemon carry the env of
+  /// whichever terminal started it; every Codex command must skip there.
+  @Test func everyCodexCommandStartsWithDaemonGuard() throws {
+    let groups = try CodexHookSettings.progressHookGroupsByEvent()
+      .merging(try CodexHookSettings.notificationHookGroupsByEvent()) { $0 + $1 }
+    let commands = groups.values.flatMap { $0 }
+      .flatMap { $0.objectValue?["hooks"]?.arrayValue ?? [] }
+      .compactMap { $0.objectValue?["command"]?.stringValue }
+    #expect(!commands.isEmpty)
+    for command in commands {
+      #expect(command.hasPrefix(CodexHookSettings.daemonGuard))
+    }
+  }
+
+  @Test func unguardedCommandsArePrunedOnReinstall() {
+    #expect(CodexHookSettings.historicalProgressCommands.contains(AgentHookSettingsCommand.busyCommand(active: true)))
+    #expect(CodexHookSettings.historicalProgressCommands.contains(AgentHookSettingsCommand.busyCommand(active: false)))
+    #expect(
+      CodexHookSettings.historicalNotificationCommands.contains(
+        AgentHookSettingsCommand.notificationCommand(agent: "codex")
+      )
+    )
   }
 }

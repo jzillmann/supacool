@@ -44,10 +44,11 @@ struct RemoteHookInstallerTests {
   @Test func snippetPrunesPreviouslyInstalledSupacoolGroups() throws {
     // Reconnect-after-reconnect would otherwise stack duplicate groups
     // into the same event's array forever. The merge script filters
-    // groups whose sole command is one of ours before appending.
+    // groups made only of Supacool commands (current or from an older
+    // build, recognized by SUPACOOL_SOCKET_PATH) before appending.
     let snippet = try #require(RemoteHookInstaller.bootstrapSnippet(for: .claude))
     #expect(snippet.contains("our_cmds"))
-    #expect(snippet.contains("all(c in our_cmds for c in cmds)"))
+    #expect(snippet.contains(#"all(c in our_cmds or "SUPACOOL_SOCKET_PATH" in (c or "") for c in cmds)"#))
   }
 
   @Test func snippetExitsCleanlyWithoutPython3() throws {

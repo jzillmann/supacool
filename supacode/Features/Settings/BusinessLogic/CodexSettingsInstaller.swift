@@ -73,7 +73,7 @@ nonisolated struct CodexSettingsInstaller {
     try fileInstaller.install(
       settingsURL: settingsURL,
       hookGroupsByEvent: try CodexHookSettings.progressHookGroupsByEvent(),
-      additionalHistoricalCommands: Set(AgentHookSettingsCommand.historicalBusyCommands)
+      additionalHistoricalCommands: CodexHookSettings.historicalProgressCommands
     )
   }
 
@@ -81,7 +81,8 @@ nonisolated struct CodexSettingsInstaller {
     try await enableHooksFeature()
     try fileInstaller.install(
       settingsURL: settingsURL,
-      hookGroupsByEvent: try CodexHookSettings.notificationHookGroupsByEvent()
+      hookGroupsByEvent: try CodexHookSettings.notificationHookGroupsByEvent(),
+      additionalHistoricalCommands: CodexHookSettings.historicalNotificationCommands
     )
   }
 
@@ -89,14 +90,15 @@ nonisolated struct CodexSettingsInstaller {
     try fileInstaller.uninstall(
       settingsURL: settingsURL,
       hookGroupsByEvent: try CodexHookSettings.progressHookGroupsByEvent(),
-      additionalHistoricalCommands: Set(AgentHookSettingsCommand.historicalBusyCommands)
+      additionalHistoricalCommands: CodexHookSettings.historicalProgressCommands
     )
   }
 
   func uninstallNotificationHooks() throws {
     try fileInstaller.uninstall(
       settingsURL: settingsURL,
-      hookGroupsByEvent: try CodexHookSettings.notificationHookGroupsByEvent()
+      hookGroupsByEvent: try CodexHookSettings.notificationHookGroupsByEvent(),
+      additionalHistoricalCommands: CodexHookSettings.historicalNotificationCommands
     )
   }
 

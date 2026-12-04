@@ -137,7 +137,13 @@ Event wiring (see `ClaudeHookSettings` / `CodexHookSettings` for the current tru
   app-server daemon that inherits the `SUPACOOL_*` env of whichever terminal started it;
   every Codex hook then reported that one tab, and review loops never saw their
   reviewer's Stop. Supacool launches and resumes Codex with `--no-daemon`
-  (`AgentRegistry.codexBuiltin`) for this reason — keep it.
+  (`AgentRegistry.codexBuiltin`) for this reason — keep it. A hand-typed `codex` has no
+  such flag, so every Codex hook command starts with `CodexHookSettings.daemonGuard`: it
+  exits when the hook's `$PPID` has no controlling tty (the daemon has none, a TUI has
+  one). A daemon-run turn then reports nothing, instead of putting its final message —
+  and the PR URLs in it — on another card. Outdated command strings are listed in
+  `CodexHookSettings.historical*Commands` (local) and pruned by `SUPACOOL_SOCKET_PATH`
+  match (remote), so a reinstall replaces them and does not stack a duplicate.
 - **A misrouted id is recovered, not lost.** A Codex started without `--no-daemon` (an
   older build, or hand-typed) never gets its `session_id` captured. On Resume, a secondary
   agent terminal without an id is looked up in the agent's own store

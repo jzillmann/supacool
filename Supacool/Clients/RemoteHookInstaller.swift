@@ -155,12 +155,13 @@ nonisolated enum RemoteHookInstaller {
           cur = hooks.get(event, [])
           if not isinstance(cur, list):
               cur = []
-          # Drop any pre-existing group that contains ONLY our commands —
-          # keeps reconnects from stacking duplicates over time.
+          # Drop any pre-existing group that contains ONLY Supacool commands
+          # (current or from an older build) — keeps reconnects from
+          # stacking duplicates and retires outdated command strings.
           pruned = []
           for group in cur:
               cmds = [h.get("command") for h in group.get("hooks", []) if isinstance(h, dict)]
-              if cmds and all(c in our_cmds for c in cmds):
+              if cmds and all(c in our_cmds or "SUPACOOL_SOCKET_PATH" in (c or "") for c in cmds):
                   continue
               pruned.append(group)
           hooks[event] = pruned + our_groups

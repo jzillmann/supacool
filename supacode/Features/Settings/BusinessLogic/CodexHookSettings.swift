@@ -1,9 +1,27 @@
 import Foundation
 
 nonisolated enum CodexHookSettings {
-  fileprivate static let busyOn = AgentHookSettingsCommand.busyCommand(active: true)
-  fileprivate static let busyOff = AgentHookSettingsCommand.busyCommand(active: false)
-  fileprivate static let notify = AgentHookSettingsCommand.notificationCommand(agent: "codex")
+  /// Skips the hook when its parent has no controlling tty. A Codex TUI
+  /// started without `--no-daemon` (e.g. typed by hand) runs its turns in a
+  /// shared, tty-less app-server daemon whose `SUPACOOL_*` env belongs to
+  /// whichever terminal started it — so its hooks would land on the wrong
+  /// card. Fails open: no `ps`, or a dead parent, still sends.
+  static let daemonGuard = #"case "$(/bin/ps -o tty= -p "$PPID" 2>/dev/null)" in *'?'*) false ;; esac && "#
+
+  fileprivate static let busyOn = daemonGuard + AgentHookSettingsCommand.busyCommand(active: true)
+  fileprivate static let busyOff = daemonGuard + AgentHookSettingsCommand.busyCommand(active: false)
+  fileprivate static let notify = daemonGuard + AgentHookSettingsCommand.notificationCommand(agent: "codex")
+
+  /// Pre-`daemonGuard` command strings, pruned on (un)install so they don't
+  /// keep firing next to the guarded ones.
+  static let historicalProgressCommands: Set<String> = Set(AgentHookSettingsCommand.historicalBusyCommands)
+    .union([
+      AgentHookSettingsCommand.busyCommand(active: true),
+      AgentHookSettingsCommand.busyCommand(active: false),
+    ])
+  static let historicalNotificationCommands: Set<String> = [
+    AgentHookSettingsCommand.notificationCommand(agent: "codex")
+  ]
 
   static func progressHookGroupsByEvent() throws -> [String: [JSONValue]] {
     try AgentHookPayloadSupport.extractHookGroups(
