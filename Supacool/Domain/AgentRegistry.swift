@@ -138,8 +138,9 @@ nonisolated enum AgentRegistry {
   )
 
   // Antigravity CLI (`agy`, Google). Flags verified against agy 1.5.15 `--help`.
-  // - No model list: `agy models` ids churn per release; free-form still works,
-  //   and "Default" sends no flag so agy's own default applies.
+  // - No static model list: `agy models` ids churn per release, so the New
+  //   Terminal sheet asks `agy models` live (`AgentModelCatalog`). "Default"
+  //   sends no flag so agy's own default applies.
   // - Plan mode left off: agy uses `--mode plan`, not `--permission-mode plan`.
   // - Hooks come from a Supacool-owned agy plugin (`AntigravityHooksInstaller`),
   //   installed on spawn/resume; they capture the conversation id for Resume.

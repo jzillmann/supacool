@@ -27,6 +27,8 @@ struct NewTerminalSheet: View {
   /// no `--model` flag is passed). Loaded off `store.agent` so the model picker
   /// can show, e.g. "Default (opus[1m])". `nil` → plain "Default" label.
   @State private var defaultModel: String?
+  /// Live model ids for agents with no static `knownModels` (Antigravity).
+  @State private var discoveredModels: [String] = []
   @State private var skillQuery: SkillQuery?
   @State private var selectedSkillID: Skill.ID?
   @State private var promptEditorHandle = PromptTextEditorHandle()
@@ -135,8 +137,12 @@ struct NewTerminalSheet: View {
     }
     .task(id: store.agent?.id) {
       defaultModel = nil
+      discoveredModels = []
       guard let agent = store.agent, agent.supportsModelSelection else { return }
       defaultModel = await AgentDefaultModel.resolve(for: agent)
+      if agent.knownModels.isEmpty {
+        discoveredModels = await AgentModelCatalog.discover(for: agent)
+      }
     }
     .onChange(of: store.agent) { _, _ in
       skillQuery = nil
@@ -227,18 +233,19 @@ struct NewTerminalSheet: View {
   /// the agent pick its own model. Only shown for agents that declare a
   /// `modelFlag` in the registry.
   private func modelPicker(for agent: AgentType) -> some View {
-    Picker(selection: $store.model) {
+    let models = agent.knownModels.isEmpty ? discoveredModels : agent.knownModels
+    return Picker(selection: $store.model) {
       // Show what "Default" actually resolves to (the agent's saved default,
       // e.g. "Default (opus[1m])") so it's visible in the collapsed control —
       // an in-session `/model` persists to that default and would otherwise be
       // an invisible launch choice.
       Text(defaultModel.map { "Default (\($0))" } ?? "Default").tag("")
-      ForEach(agent.knownModels, id: \.self) { model in
+      ForEach(models, id: \.self) { model in
         Text(model).tag(model)
       }
       // Keep a prefilled value (rerun/bookmark/draft) selectable even
       // when it's no longer in the registry's suggestion list.
-      if !store.model.isEmpty, !agent.knownModels.contains(store.model) {
+      if !store.model.isEmpty, !models.contains(store.model) {
         Text(store.model).tag(store.model)
       }
     } label: {
