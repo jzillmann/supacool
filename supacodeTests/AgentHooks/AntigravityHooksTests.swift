@@ -25,6 +25,23 @@ struct AntigravityHooksTests {
     ])
   }
 
+  @Test func trustAddsWorkspaceOnceAndKeepsOtherSettings() throws {
+    let home = URL(filePath: NSTemporaryDirectory()).appending(path: "agy-trust-\(UUID().uuidString)")
+    defer { try? fileManager.removeItem(at: home) }
+    let installer = AntigravityHooksInstaller(homeDirectoryURL: home, fileManager: fileManager)
+    try fileManager.createDirectory(at: installer.settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(#"{"permissions":{"allow":["x"]},"trustedWorkspaces":["/a"]}"#.utf8).write(to: installer.settingsURL)
+
+    try installer.trust(URL(filePath: "/repo/wt/"))
+    try installer.trust(URL(filePath: "/repo/wt"))
+
+    let settings = try #require(
+      try JSONSerialization.jsonObject(with: Data(contentsOf: installer.settingsURL)) as? [String: Any]
+    )
+    #expect(settings["trustedWorkspaces"] as? [String] == ["/a", "/repo/wt"])
+    #expect((settings["permissions"] as? [String: [String]])?["allow"] == ["x"])
+  }
+
   @Test func stopPayloadMapsConversationIDAndReadsFinalMessageFromTranscript() throws {
     let dir = URL(filePath: NSTemporaryDirectory()).appending(path: "agy-\(UUID().uuidString)/.gemini/logs")
     try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)

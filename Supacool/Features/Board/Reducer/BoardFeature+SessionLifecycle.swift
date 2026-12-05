@@ -232,7 +232,7 @@ extension BoardFeature {
       }
       if agent.id == AntigravityHooksInstaller.agentName {
         do {
-          try await antigravityHooks.install()
+          try await antigravityHooks.install(worktree.workingDirectory)
         } catch {
           boardLogger.warning("Failed to auto-install agy hooks: \(error)")
         }
@@ -490,7 +490,7 @@ extension BoardFeature {
       }
       if agent.id == AntigravityHooksInstaller.agentName {
         do {
-          try await antigravityHooks.install()
+          try await antigravityHooks.install(worktree.workingDirectory)
         } catch {
           boardLogger.warning("Failed to auto-install agy hooks: \(error)")
         }

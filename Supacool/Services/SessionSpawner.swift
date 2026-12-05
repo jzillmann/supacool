@@ -102,7 +102,7 @@ enum SessionSpawner {
     }
     if request.agent?.id == AntigravityHooksInstaller.agentName {
       do {
-        try await antigravityHooks.install()
+        try await antigravityHooks.install(worktree.workingDirectory)
       } catch {
         sessionSpawnerLogger.warning("Failed to auto-install agy hooks: \(error)")
       }
