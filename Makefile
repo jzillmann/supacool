@@ -131,6 +131,13 @@ install-dev-build: build-app # install dev build to /Applications
 	echo "copying $$src -> $$dst"; \
 	rm -rf "$$dst"; \
 	ditto "$$src" "$$dst"; \
+	identity="$${SUPACOOL_SIGN_IDENTITY:-$$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1)}"; \
+	if [ -n "$$identity" ]; then \
+		echo "signing $$dst as $$identity"; \
+		codesign --force --deep --preserve-metadata=entitlements --sign "$$identity" "$$dst"; \
+	else \
+		echo "no Apple Development identity found; $$dst stays ad-hoc signed"; \
+	fi; \
 	echo "installed $$dst"
 
 # Release builds for daily driving. Debug is -Onone/-O0, which is a real cost
@@ -169,6 +176,13 @@ install-release-build: build-app-release # Install optimized build to /Applicati
 	echo "copying $$src -> $$dst"; \
 	rm -rf "$$dst"; \
 	ditto "$$src" "$$dst"; \
+	identity="$${SUPACOOL_SIGN_IDENTITY:-$$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1)}"; \
+	if [ -n "$$identity" ]; then \
+		echo "signing $$dst as $$identity"; \
+		codesign --force --deep --preserve-metadata=entitlements --sign "$$identity" "$$dst"; \
+	else \
+		echo "no Apple Development identity found; $$dst stays ad-hoc signed"; \
+	fi; \
 	echo "installed $$dst"
 
 archive: build-ghostty-xcframework # Archive Release build for distribution

@@ -73,6 +73,16 @@ Check with `codesign -dv --verbose=2 <app>`: a good local build reads `flags=0x2
 a broken one `flags=0x10002(adhoc,runtime)`. `archive` keeps the hardened runtime on
 purpose — it signs with a real Developer ID, which notarization requires.
 
+**"Install the app" means install AND sign.** `make install-release-build` (and `install-dev-build`) copy the
+app to `/Applications` and then re-signs it (`codesign --force --deep`) with a real
+identity: `$SUPACOOL_SIGN_IDENTITY`, or else the first `Apple Development` identity in the
+keychain. Why: macOS binds privacy grants (Developer Tools, Accessibility, …) to the
+signing certificate + bundle id. An ad-hoc signature binds them to one build hash, so
+every rebuild silently drops the grant. After the first signed install, add the app to
+System Settings › Privacy & Security › Developer Tools once; later installs keep it. With
+no identity found the app stays ad-hoc signed and the step says so. The hardened runtime
+stays off (see above), so library validation does not care about the new Team ID.
+
 Note the single-instance guard: quit a running Supacool before launching another
 build of it, or the second one exits with the "already running" alert.
 

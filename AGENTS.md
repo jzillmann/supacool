@@ -32,7 +32,8 @@ make test                            # Run full test suite
 # Daily driving — Debug is -Onone, which costs real CPU once the board runs a
 # large fleet (the hot path is ghostty's kqueue loop multiplexing one PTY per
 # session). Use the optimized build for the app you actually live in.
-make install-release-build           # Optimized build → /Applications
+make install-release-build           # Optimized build → /Applications, signed with your Apple Development
+                                     # identity so privacy grants survive rebuilds. "Install the app" = this.
 
 # Only the Supacool tests (faster iteration)
 # Keep -derivedDataPath AND PRODUCT_BUNDLE_IDENTIFIER: together they stop the test
