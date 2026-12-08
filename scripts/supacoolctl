@@ -15,7 +15,7 @@
 #                     [--agent <id>] [--name <title>] [--model <m>]
 #
 # Environment:
-#   SUPACOOL_CTL_URL    endpoint (default http://127.0.0.1:4519/mcp).
+#   SUPACOOL_CTL_URL    endpoint (default http://127.0.0.1:47519/mcp).
 #                       Point at a tailscale-served URL to drive the board
 #                       from another machine or a cloud sandbox.
 #   SUPACOOL_CTL_TOKEN  bearer token (default: contents of
@@ -25,7 +25,7 @@
 # access" enabled in Settings → Remote Control.
 set -euo pipefail
 
-URL="${SUPACOOL_CTL_URL:-http://127.0.0.1:4519/mcp}"
+URL="${SUPACOOL_CTL_URL:-http://127.0.0.1:47519/mcp}"
 TOKEN="${SUPACOOL_CTL_TOKEN:-}"
 if [ -z "$TOKEN" ]; then
   TOKEN_FILE="$HOME/.supacool/mcp-token"

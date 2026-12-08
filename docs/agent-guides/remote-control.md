@@ -25,7 +25,10 @@ external MCP client (claude mcp add --transport http …)
   `SupacoolApp.init`) consumes `$settingsFile.publisher.values` and
   starts/stops/restarts the server from
   `GlobalSettings.remoteControlServerEnabled` / `remoteControlServerPort`
-  (default off / 4519). Deliberately **not** a window-bound sync view — a
+  (default off / 47519). A stored 4519 — the old default — decodes as
+  47519: 4519 is a centrum_backend `dev` slot port, and `dev stop` used to
+  SIGKILL whatever held one (CEN-12871). Keep the port out of 3001–3899,
+  4444–5342 and 8081–8979. Deliberately **not** a window-bound sync view — a
   `.task`/`.onChange` on window content never fires when the window doesn't
   open (SwiftUI window restoration can keep it closed), and the control plane
   must run headless. Gotcha: don't put Combine operators (`.map`, etc.) on the
@@ -127,7 +130,7 @@ sandbox.
 Control has a copy-button for:
 
 ```
-claude mcp add --transport http supacool http://127.0.0.1:4519/mcp \
+claude mcp add --transport http supacool http://127.0.0.1:47519/mcp \
   --header "Authorization: Bearer <token>"
 ```
 

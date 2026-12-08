@@ -64,6 +64,10 @@ nonisolated struct GlobalSettings: Codable, Equatable, Sendable {
   /// `127.0.0.1:remoteControlServerPort` (bearer-token gated).
   var remoteControlServerEnabled: Bool
   var remoteControlServerPort: Int
+  /// The first default. It sits in centrum_backend's `dev` port slots (files =
+  /// 4443 + slot), whose `dev stop` SIGKILLs any process on a slot's port — twice
+  /// it killed Supacool. Decoding moves it to the current default.
+  static let legacyRemoteControlServerPort = 4519
   /// Write tools (send_input, resume/rerun) are a separate opt-in on top of
   /// the read-only server — injecting terminal input is arbitrary command
   /// execution. Checked per request; no server restart involved.
@@ -100,7 +104,7 @@ nonisolated struct GlobalSettings: Codable, Equatable, Sendable {
     preferredBrowserBundleID: nil,
     localServerBrowser: nil,
     remoteControlServerEnabled: false,
-    remoteControlServerPort: 4519,
+    remoteControlServerPort: 47519,
     remoteControlServerAllowsWrites: false
   )
 
@@ -135,7 +139,7 @@ nonisolated struct GlobalSettings: Codable, Equatable, Sendable {
     preferredBrowserBundleID: String? = nil,
     localServerBrowser: BrowserChoice? = nil,
     remoteControlServerEnabled: Bool = false,
-    remoteControlServerPort: Int = 4519,
+    remoteControlServerPort: Int = 47519,
     remoteControlServerAllowsWrites: Bool = false
   ) {
     self.appearanceMode = appearanceMode
@@ -292,9 +296,11 @@ nonisolated struct GlobalSettings: Codable, Equatable, Sendable {
     remoteControlServerEnabled =
       try container.decodeIfPresent(Bool.self, forKey: .remoteControlServerEnabled)
       ?? Self.default.remoteControlServerEnabled
+    let decodedPort = try container.decodeIfPresent(Int.self, forKey: .remoteControlServerPort)
     remoteControlServerPort =
-      try container.decodeIfPresent(Int.self, forKey: .remoteControlServerPort)
-      ?? Self.default.remoteControlServerPort
+      decodedPort == Self.legacyRemoteControlServerPort
+      ? Self.default.remoteControlServerPort
+      : decodedPort ?? Self.default.remoteControlServerPort
     remoteControlServerAllowsWrites =
       try container.decodeIfPresent(Bool.self, forKey: .remoteControlServerAllowsWrites)
       ?? Self.default.remoteControlServerAllowsWrites

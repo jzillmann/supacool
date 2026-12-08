@@ -28,7 +28,7 @@ struct RemoteControlSettingsView: View {
 
         LabeledContent {
           TextField(
-            "4519",
+            "47519",
             value: $store.remoteControlServerPort,
             format: .number.grouping(.never)
           )

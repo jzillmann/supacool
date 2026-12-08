@@ -254,13 +254,23 @@ struct SettingsFilePersistenceTests {
     #expect(reloaded.global.remoteControlServerAllowsWrites == true)
   }
 
+  /// 4519, the first default, lies in centrum_backend's `dev` port slots, whose
+  /// `dev stop` SIGKILLs the port's holder. A stored 4519 moves to the default;
+  /// any other port the user chose stays.
+  @Test(.dependencies) func decodesLegacyRemoteControlPortAsDefault() throws {
+    let legacy = Data(#"{"global":{"remoteControlServerPort":4519}}"#.utf8)
+    #expect(try JSONDecoder().decode(SettingsFile.self, from: legacy).global.remoteControlServerPort == 47519)
+    let custom = Data(#"{"global":{"remoteControlServerPort":5000}}"#.utf8)
+    #expect(try JSONDecoder().decode(SettingsFile.self, from: custom).global.remoteControlServerPort == 5000)
+  }
+
   /// Settings files written before the remote-control fields existed must
-  /// decode to the defaults (server off, port 4519) — not wipe anything.
+  /// decode to the defaults (server off, port 47519) — not wipe anything.
   @Test(.dependencies) func decodesMissingRemoteControlFieldsAsDefaults() throws {
     let json = Data(#"{"global":{"appearanceMode":"light"}}"#.utf8)
     let decoded = try JSONDecoder().decode(SettingsFile.self, from: json)
     #expect(decoded.global.remoteControlServerEnabled == false)
-    #expect(decoded.global.remoteControlServerPort == 4519)
+    #expect(decoded.global.remoteControlServerPort == 47519)
     #expect(decoded.global.remoteControlServerAllowsWrites == false)
     #expect(decoded.global.appearanceMode == .light)
   }
