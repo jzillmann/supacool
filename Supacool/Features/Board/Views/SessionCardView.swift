@@ -124,9 +124,10 @@ struct SessionCardView: View {
           compositionPill
         }
         Spacer()
-        if (session.reviewLoop != nil && !session.isReviewLoopSpent) || canStartReviewLoop {
+        if reviewLoopShown != nil || canStartReviewLoop {
           ReviewLoopControl(
-            state: session.reviewLoop,
+            state: reviewLoopShown,
+            isPartial: session.isReviewLoopPartial(excluding: pullRequestOwnership.watchedKeys),
             canStart: canStartReviewLoop,
             startSubject: session.reviewablePullRequestsLabel(excluding: pullRequestOwnership.watchedKeys),
             onStart: { onStartReviewLoop?() },
@@ -413,6 +414,12 @@ struct SessionCardView: View {
 
   private var canStartReviewLoop: Bool {
     onStartReviewLoop != nil && session.canStartReviewLoop(excluding: pullRequestOwnership.watchedKeys)
+  }
+
+  /// The loop the review control shows; nil when a passed loop is spent,
+  /// so the start control offers a fresh review of the new PRs instead.
+  private var reviewLoopShown: ReviewLoopState? {
+    session.isReviewLoopSpent(excluding: pullRequestOwnership.watchedKeys) ? nil : session.reviewLoop
   }
 
   private func priorityButton(action: @escaping () -> Void) -> some View {

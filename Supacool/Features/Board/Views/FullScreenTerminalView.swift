@@ -344,10 +344,12 @@ struct FullScreenTerminalView: View {
         priorityFlag
       }
       referenceChips(.pullRequests)
-      if (session.reviewLoop != nil && !session.isReviewLoopSpent) || canStartReviewLoop {
+      if reviewLoopShown != nil || canStartReviewLoop {
         ReviewLoopControl(
-          state: session.reviewLoop,
+          state: reviewLoopShown,
+          isPartial: session.isReviewLoopPartial(excluding: pullRequestOwnership.watchedKeys),
           canStart: canStartReviewLoop,
+          showsQuickAskReviewer: true,
           startSubject: session.reviewablePullRequestsLabel(excluding: pullRequestOwnership.watchedKeys),
           onStart: onStartReviewLoop,
           onOpenReviewer: onOpenReviewLoopReviewer,
@@ -441,6 +443,12 @@ struct FullScreenTerminalView: View {
 
   private var canStartReviewLoop: Bool {
     session.canStartReviewLoop(excluding: pullRequestOwnership.watchedKeys)
+  }
+
+  /// The loop the review control shows; nil when a passed loop is spent,
+  /// so the start control offers a fresh review of the new PRs instead.
+  private var reviewLoopShown: ReviewLoopState? {
+    session.isReviewLoopSpent(excluding: pullRequestOwnership.watchedKeys) ? nil : session.reviewLoop
   }
 
   /// Catch-all "⋮" menu for less-frequent session actions (priority, rename,

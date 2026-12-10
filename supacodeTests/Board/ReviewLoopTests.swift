@@ -88,12 +88,41 @@ struct ReviewLoopTests {
         }
       )
     }
-    #expect(session(.passed, [.merged, .merged]).isReviewLoopSpent)
-    #expect(!session(.passed, [.merged, .open]).isReviewLoopSpent)
-    #expect(!session(.passed, [.merged, nil]).isReviewLoopSpent)
-    #expect(!session(.passed, [.merged, .closed]).isReviewLoopSpent)
-    #expect(!session(.passed, []).isReviewLoopSpent)
-    #expect(!session(.stopped, [.merged]).isReviewLoopSpent)
+    #expect(session(.passed, [.merged, .merged]).isReviewLoopSpent())
+    #expect(!session(.passed, [.merged, .open]).isReviewLoopSpent())
+    #expect(!session(.passed, [.merged, nil]).isReviewLoopSpent())
+    #expect(!session(.passed, [.merged, .closed]).isReviewLoopSpent())
+    #expect(!session(.passed, []).isReviewLoopSpent())
+    #expect(!session(.stopped, [.merged]).isReviewLoopSpent())
+  }
+
+  @Test func passedPillTracksWhichOpenPullRequestsItReviewed() {
+    func session(reviewed: [Int], open: [Int]) -> AgentSession {
+      let url = { (number: Int) in "https://github.com/acme/widgets/pull/\(number)" }
+      return AgentSession(
+        repositoryID: "/tmp/repo",
+        worktreeID: "/tmp/repo",
+        agent: .claude,
+        initialPrompt: "Fix",
+        displayName: "Fix",
+        reviewLoop: ReviewLoopState(
+          pullRequestURL: reviewed.first.map(url),
+          additionalPullRequestURLs: reviewed.dropFirst().map(url),
+          phase: .passed
+        ),
+        references: [.pullRequest(owner: "acme", repo: "widgets", number: 1, state: .merged, title: nil)]
+          + open.map { .pullRequest(owner: "acme", repo: "widgets", number: $0, state: .open, title: nil) }
+      )
+    }
+    // Only a new PR is open: the old "Passed" is about other work.
+    #expect(session(reviewed: [1], open: [2]).isReviewLoopSpent())
+    #expect(!session(reviewed: [1], open: [2]).isReviewLoopPartial())
+    // One reviewed, one new: yellow.
+    #expect(!session(reviewed: [2], open: [2, 3]).isReviewLoopSpent())
+    #expect(session(reviewed: [2], open: [2, 3]).isReviewLoopPartial())
+    // Every open PR reviewed: plain green.
+    #expect(!session(reviewed: [2, 3], open: [2, 3]).isReviewLoopSpent())
+    #expect(!session(reviewed: [2, 3], open: [2, 3]).isReviewLoopPartial())
   }
 
   @Test func reportParserExtractsPayloadFromFinalMessage() {

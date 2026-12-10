@@ -472,10 +472,29 @@ nonisolated extension AgentSession {
       && !reviewablePullRequests(excluding: watchedKeys).isEmpty
   }
 
-  /// A passed loop whose PRs have all merged has nothing left to say: the
-  /// header and card drop its "Passed" pill instead of letting it linger.
-  var isReviewLoopSpent: Bool {
-    reviewLoop?.phase == .passed && allPullRequestsMerged
+  /// A passed loop has nothing left to say once its PRs all merged, or once
+  /// the session moved on to open PRs it never reviewed (one session, a new
+  /// PR). The header and card then drop its "Passed" pill.
+  func isReviewLoopSpent(excluding watchedKeys: Set<String> = []) -> Bool {
+    guard let coverage = passedReviewCoverage(excluding: watchedKeys) else { return false }
+    return allPullRequestsMerged || (coverage.open > 0 && coverage.reviewed == 0)
+  }
+
+  /// A passed loop covers some, but not all, of the open PRs: show it as a
+  /// warning, the new PR still needs a review.
+  func isReviewLoopPartial(excluding watchedKeys: Set<String> = []) -> Bool {
+    guard let coverage = passedReviewCoverage(excluding: watchedKeys) else { return false }
+    return coverage.reviewed > 0 && coverage.reviewed < coverage.open
+  }
+
+  /// Open PRs now, and how many of them the passed loop reviewed. Nil when no loop passed.
+  private func passedReviewCoverage(excluding watchedKeys: Set<String>) -> (open: Int, reviewed: Int)? {
+    guard let loop = reviewLoop, loop.phase == .passed else { return nil }
+    let open = BoardFeature.actionablePullRequestURLs(in: self, excluding: watchedKeys)
+    // A loop that recorded no PRs can't tell old work from new: count it as covering all.
+    guard !loop.pullRequestURLs.isEmpty else { return (open.count, open.count) }
+    let reviewed = Set(loop.pullRequestURLs)
+    return (open.count, open.filter(reviewed.contains).count)
   }
 
   /// True when the session has at least one PR and every one of them merged.

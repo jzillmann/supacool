@@ -6,9 +6,14 @@ import SwiftUI
 /// presents the current snapshot and invokes the supplied intents.
 struct ReviewLoopControl: View {
   let state: ReviewLoopState?
+  /// A passed loop that reviewed only some of the open PRs: shown in yellow.
+  var isPartial = false
   /// True when a loop can start, or start over on top of a finished /
   /// parked one. `startSubject` names the PRs it would read (`#42, #43`).
   let canStart: Bool
+  /// When true (full-screen header), surface a one-click `Ask reviewer`
+  /// button right beside the pill whenever the agent left a reply/options.
+  var showsQuickAskReviewer = false
   var startSubject: String = ""
   let onStart: () -> Void
   let onOpenReviewer: () -> Void
@@ -21,11 +26,50 @@ struct ReviewLoopControl: View {
   var body: some View {
     Group {
       if let state {
-        activeControl(state)
+        HStack(spacing: 4) {
+          activeControl(state)
+          if showsQuickAskReviewer && state.canAskReviewer {
+            quickAskReviewerButton
+          }
+        }
       } else if canStart {
         startControl
       }
     }
+  }
+
+  private var quickAskReviewerButton: some View {
+    Button {
+      onChoose(.askReviewer)
+    } label: {
+      ViewThatFits(in: .horizontal) {
+        quickAskReviewerCapsule(showsLabel: true)
+        quickAskReviewerCapsule(showsLabel: false)
+      }
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(ReviewDecisionChoice.askReviewer.title)
+    .help(
+      "Send the agent's reply or options to the reviewer to pick a preferred approach and route its answer back"
+    )
+  }
+
+  private func quickAskReviewerCapsule(showsLabel: Bool) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: ReviewDecisionChoice.askReviewer.systemImage)
+        .font(.caption2)
+        .accessibilityHidden(true)
+      if showsLabel {
+        Text(ReviewDecisionChoice.askReviewer.title)
+          .font(.caption2.weight(.semibold))
+          .lineLimit(1)
+      }
+    }
+    .foregroundStyle(.secondary)
+    .padding(.horizontal, 6)
+    .padding(.vertical, 2)
+    .background(Color.primary.opacity(0.08))
+    .clipShape(Capsule())
   }
 
   private var startControl: some View {
@@ -56,7 +100,7 @@ struct ReviewLoopControl: View {
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Review loop, round \(state.round) of \(state.maximumRounds)")
-    .help("Review loop: \(compactLabel(state)), round \(state.round) of \(state.maximumRounds) — click for details")
+    .help(helpText(state))
     .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
       ReviewLoopPopover(
         state: state,
@@ -68,6 +112,12 @@ struct ReviewLoopControl: View {
         onStop: onStop
       )
     }
+  }
+
+  private func helpText(_ state: ReviewLoopState) -> String {
+    let partialNote = isPartial && state.phase == .passed ? " — a new open PR is not reviewed yet" : ""
+    return "Review loop: \(compactLabel(state)), round \(state.round) of \(state.maximumRounds)"
+      + "\(partialNote) — click for details"
   }
 
   private func activeCapsule(_ state: ReviewLoopState, showsLabel: Bool) -> some View {
@@ -112,7 +162,7 @@ struct ReviewLoopControl: View {
 
   private func phaseColor(_ state: ReviewLoopState) -> Color {
     switch state.phase {
-    case .passed: return .green
+    case .passed: return isPartial ? .yellow : .green
     case .needsDecision, .stopped: return .orange
     case .reviewing, .fixing, .conferring, .diagnosing: return .accentColor
     }
