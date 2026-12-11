@@ -477,10 +477,11 @@ extension BoardFeatureTests {
     #expect(store.state.sessions[1].reviewLoop?.lastReviewedSHA == "second-sha")
   }
 
-  @Test(.dependencies) func quietFixTurnsKeepWaitingUntilTheLimit() async throws {
+  @Test(.dependencies) func quietFixTurnsStayInFixingAndContinueOnCommit() async throws {
+    let reviewerID = UUID()
     let session = reviewLoopSession(
       loop: ReviewLoopState(
-        reviewerTerminalID: UUID(),
+        reviewerTerminalID: reviewerID,
         phase: .fixing,
         round: 1,
         lastReviewedSHA: "same-sha",
@@ -490,23 +491,134 @@ extension BoardFeatureTests {
     let commands = LockIsolated<[TerminalClient.Command]>([])
     let store = reviewLoopStore(session: session, commands: commands)
 
-    // An agent that ends a turn while its tests or push still run is not stuck.
-    for quietTurn in 1..<BoardFeature.reviewLoopCommitlessTurnLimit {
+    // Back-and-forth chat turns (questions, options, CI checks) never pop up a
+    // decision card — the loop waits quietly in `.fixing` for a pushed commit.
+    for quietTurn in 1...5 {
       await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: "same-sha"))
       let loop = try #require(store.state.sessions.first?.reviewLoop)
       #expect(loop.phase == .fixing)
+      #expect(!loop.pausedDuringFix)
       #expect(loop.commitlessTurnCount == quietTurn)
       #expect(store.state.pendingReviewDecisions.isEmpty)
     }
+    #expect(commands.value.isEmpty)
 
-    await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: "same-sha"))
+    // Once the user answers and the agent pushes, the loop continues automatically.
+    await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: "new-sha"))
+    await store.finish()
 
     let loop = try #require(store.state.sessions.first?.reviewLoop)
-    #expect(loop.phase == .needsDecision)
-    #expect(loop.pausedDuringFix)
-    #expect(loop.decisionChoices == [.resumeRound])
-    #expect(store.state.pendingReviewDecisions.map(\.id) == [session.id])
-    #expect(commands.value.isEmpty)
+    #expect(loop.phase == .reviewing)
+    #expect(loop.round == 2)
+    #expect(loop.expectedReviewSHA == "new-sha")
+    #expect(loop.commitlessTurnCount == 0)
+    guard case .sendPrompt(_, let tabID, let prompt) = try #require(commands.value.first) else {
+      Issue.record("Expected re-review prompt on the reviewer terminal")
+      return
+    }
+    #expect(tabID.rawValue == reviewerID)
+    #expect(prompt.contains("expected new-sha"))
+  }
+
+  @Test(.dependencies) func blockedVerdictRoutesDirectlyToChatAndContinuesOnCommit() async throws {
+    let reviewerID = UUID()
+    let session = reviewLoopSession(
+      loop: ReviewLoopState(
+        reviewerTerminalID: reviewerID,
+        phase: .reviewing,
+        round: 1,
+        maximumRounds: 5
+      )
+    )
+    let commands = LockIsolated<[TerminalClient.Command]>([])
+    let store = reviewLoopStore(session: session, commands: commands, headSHA: "decided-sha")
+
+    await store.send(
+      .reviewLoopAgentTurnEnded(
+        worktreeID: session.worktreeID,
+        tabID: reviewerID,
+        surfaceID: reviewerID,
+        agent: "codex",
+        message: reviewReport(
+          verdict: "blocked",
+          sha: "abc123",
+          summary: "Needs a human decision on dataset sharing scope.",
+          findings: ["[P1] Decide whether object-type editor shares are in scope."]
+        )
+      )
+    )
+    await store.finish()
+
+    let afterBlocked = try #require(store.state.sessions.first?.reviewLoop)
+    #expect(afterBlocked.phase == .fixing)
+    #expect(afterBlocked.maximumRounds == 5)
+    #expect(store.state.pendingReviewDecisions.isEmpty)
+    guard case .sendPrompt(_, let fixTabID, let fixPrompt) = try #require(commands.value.first) else {
+      Issue.record("Expected blocked findings to go straight to the primary chat terminal")
+      return
+    }
+    #expect(fixTabID.rawValue == session.primaryTerminalID)
+    #expect(fixPrompt.contains("is blocked at abc123"))
+    #expect(fixPrompt.contains("wait for the answer"))
+    #expect(fixPrompt.contains("Decide whether object-type editor shares are in scope."))
+
+    // User answers in chat; agent implements and pushes -> loop continues to round 2.
+    await store.send(
+      .reviewLoopAgentTurnEnded(
+        worktreeID: session.worktreeID,
+        tabID: session.primaryTerminalID,
+        surfaceID: session.primaryTerminalID,
+        agent: "claude",
+        message: "Implemented option A and pushed."
+      )
+    )
+    await store.receive(\._reviewLoopImplementationHeadResolved)
+    await store.finish()
+
+    let afterCommit = try #require(store.state.sessions.first?.reviewLoop)
+    #expect(afterCommit.phase == .reviewing)
+    #expect(afterCommit.round == 2)
+    #expect(afterCommit.expectedReviewSHA == "decided-sha")
+    #expect(commands.value.count == 2)
+  }
+
+  @Test(.dependencies) func pausedFixLoopAutoContinuesWhenNewCommitLands() async throws {
+    let reviewerID = UUID()
+    let session = reviewLoopSession(
+      loop: ReviewLoopState(
+        reviewerTerminalID: reviewerID,
+        phase: .needsDecision,
+        round: 1,
+        lastReviewedSHA: "old-sha",
+        pausedDuringFix: true
+      )
+    )
+    let commands = LockIsolated<[TerminalClient.Command]>([])
+    let store = reviewLoopStore(session: session, commands: commands, headSHA: "new-sha")
+
+    await store.send(
+      .reviewLoopAgentTurnEnded(
+        worktreeID: session.worktreeID,
+        tabID: session.primaryTerminalID,
+        surfaceID: session.primaryTerminalID,
+        agent: "claude",
+        message: "Pushed the fix."
+      )
+    )
+    await store.receive(\._reviewLoopImplementationHeadResolved)
+    await store.finish()
+
+    let loop = try #require(store.state.sessions.first?.reviewLoop)
+    #expect(loop.phase == .reviewing)
+    #expect(!loop.pausedDuringFix)
+    #expect(loop.round == 2)
+    #expect(store.state.pendingReviewDecisions.isEmpty)
+    guard case .sendPrompt(_, let tabID, let prompt) = try #require(commands.value.first) else {
+      Issue.record("Expected re-review prompt once a new commit landed")
+      return
+    }
+    #expect(tabID.rawValue == reviewerID)
+    #expect(prompt.contains("expected new-sha"))
   }
 
   @Test(.dependencies) func implementationTurnEndKeepsTheAgentMessage() async throws {
@@ -889,23 +1001,18 @@ extension BoardFeatureTests {
       )
     )
     let store = reviewLoopStore(session: session, headSHA: "same-sha")
-    let limit = BoardFeature.reviewLoopCommitlessTurnLimit
 
-    for _ in 0..<limit {
-      await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: "same-sha"))
-    }
+    await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: nil))
     #expect(store.state.pendingReviewDecisions.map(\.id) == [session.id])
 
     await store.send(.snoozeReviewDecision(id: session.id))
     #expect(store.state.pendingReviewDecisions.isEmpty)
     #expect(store.state.sessions.first?.reviewLoop?.phase == .needsDecision)
 
-    // Resume, then the quiet-turn limit again: a fresh escalation shows again.
+    // Resume, then another unresolved head: a fresh escalation shows again.
     await store.send(.resumeReviewLoopRound(id: session.id))
     await store.receive(\._reviewLoopResumeHeadResolved)
-    for _ in 0..<limit {
-      await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: "same-sha"))
-    }
+    await store.send(._reviewLoopImplementationHeadResolved(id: session.id, headSHA: nil))
     #expect(store.state.pendingReviewDecisions.map(\.id) == [session.id])
   }
 
@@ -983,6 +1090,7 @@ extension BoardFeatureTests {
     }
     #expect(tabID.rawValue == reviewerID)
     #expect(prompt.contains("upstream validator rejects it"))
+    #expect(prompt.contains("pick the option you prefer"))
     #expect(prompt.contains("1. Guard against an empty response."))
     #expect(prompt.contains("SUPACOOL_REVIEW_RESULT_END"))
   }
@@ -1088,7 +1196,7 @@ extension BoardFeatureTests {
     #expect(commands.value.isEmpty)
   }
 
-  @Test(.dependencies) func reviewerAnswerThatIsBlockedParksForTheUser() async throws {
+  @Test(.dependencies) func reviewerAnswerThatIsBlockedRoutesToChat() async throws {
     let reviewerID = UUID()
     let session = reviewLoopSession(
       loop: ReviewLoopState(
@@ -1098,7 +1206,8 @@ extension BoardFeatureTests {
         lastReviewedSHA: "abc123"
       )
     )
-    let store = reviewLoopStore(session: session)
+    let commands = LockIsolated<[TerminalClient.Command]>([])
+    let store = reviewLoopStore(session: session, commands: commands)
 
     await store.send(
       .reviewLoopAgentTurnEnded(
@@ -1114,12 +1223,19 @@ extension BoardFeatureTests {
         )
       )
     )
+    await store.finish()
 
     let loop = try #require(store.state.sessions.first?.reviewLoop)
-    #expect(loop.phase == .needsDecision)
+    #expect(loop.phase == .fixing)
     #expect(!loop.pausedDuringFix)
-    #expect(loop.escalationReason?.contains("user must decide") == true)
-    #expect(store.state.pendingReviewDecisions.map(\.id) == [session.id])
+    #expect(store.state.pendingReviewDecisions.isEmpty)
+    guard case .sendPrompt(_, let tabID, let prompt) = try #require(commands.value.first) else {
+      Issue.record("Expected blocked confer reply to route to the implementation chat")
+      return
+    }
+    #expect(tabID.rawValue == session.primaryTerminalID)
+    #expect(prompt.contains("wait for the answer"))
+    #expect(prompt.contains("Pick one owner for dataset resolution."))
   }
 
   // The PR #328 incident: the loop sat on a session whose worktree was on

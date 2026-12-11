@@ -129,7 +129,8 @@ extension BoardFeature {
     guard
       let session = state.sessions.first(where: { session in
         guard session.worktreeID == worktreeID,
-          session.reviewLoop?.phase == .fixing,
+          let loop = session.reviewLoop,
+          loop.phase == .fixing || (loop.phase == .needsDecision && loop.pausedDuringFix),
           tabID == session.primaryTerminalID
         else { return false }
         return !session.terminals.contains(where: {
@@ -140,7 +141,7 @@ extension BoardFeature {
 
     let agentMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
     updateReviewLoop(state: &state, sessionID: session.id) { loop in
-      loop.lastAgentMessage = agentMessage.isEmpty ? nil : Self.capped(agentMessage, limit: 2_000)
+      loop.lastAgentMessage = agentMessage.isEmpty ? nil : Self.capped(agentMessage, limit: 6_000)
     }
     let workspaceURL = URL(fileURLWithPath: session.currentWorkspacePath)
     let pullRequestURLs = session.reviewLoop?.pullRequestURLs ?? []
@@ -232,7 +233,7 @@ extension BoardFeature {
   ) -> Effect<Action> {
     guard let session = state.sessions.first(where: { $0.id == id }),
       let loop = session.reviewLoop,
-      loop.phase == .fixing,
+      loop.phase == .fixing || (loop.phase == .needsDecision && loop.pausedDuringFix),
       let reviewerTerminalID = loop.reviewerTerminalID
     else { return .none }
 
@@ -247,21 +248,14 @@ extension BoardFeature {
     }
     guard !Self.isSameRevision(headSHA, loop.lastReviewedSHA) else {
       // Agents end turns while tests, hooks, or a push still run, and they end
-      // turns to ask the user a question. Both are normal inside a fix round:
-      // keep waiting for a pushed commit, and only park after several quiet
-      // turns in a row.
-      let quietTurns = loop.commitlessTurnCount + 1
+      // turns to discuss options or questions with the user in chat. Never pop
+      // up a decision card for quiet turns: stay in `.fixing` so the user can
+      // take as many chat turns as needed and the next pushed commit continues
+      // the loop automatically.
       updateReviewLoop(state: &state, sessionID: id) { updated in
-        updated.commitlessTurnCount = quietTurns
+        updated.commitlessTurnCount += 1
       }
-      guard quietTurns >= Self.reviewLoopCommitlessTurnLimit else { return .none }
-      return escalateReviewLoop(
-        state: &state,
-        sessionID: id,
-        reason: "The agent ended \(quietTurns) turns in a row without pushing a new commit "
-          + "after review round \(loop.round).",
-        pausedDuringFix: true
-      )
+      return .none
     }
     guard
       terminalClient.tabExists(
@@ -277,14 +271,19 @@ extension BoardFeature {
     }
 
     let nextRound = loop.round + 1
+    let effectiveMaximumRounds = max(loop.maximumRounds, nextRound)
     let now = date.now
     state.$sessions.withLock { sessions in
       guard let index = sessions.firstIndex(where: { $0.id == id }),
-        sessions[index].reviewLoop?.phase == .fixing
+        let currentPhase = sessions[index].reviewLoop?.phase,
+        currentPhase == .fixing
+          || (currentPhase == .needsDecision && sessions[index].reviewLoop?.pausedDuringFix == true)
       else { return }
       sessions[index].reviewLoop?.phase = .reviewing
       sessions[index].reviewLoop?.round = nextRound
+      sessions[index].reviewLoop?.maximumRounds = effectiveMaximumRounds
       sessions[index].reviewLoop?.expectedReviewSHA = headSHA
+      sessions[index].reviewLoop?.pausedDuringFix = false
       sessions[index].reviewLoop?.commitlessTurnCount = 0
       sessions[index].reviewLoop?.escalationReason = nil
       sessions[index].reviewLoop?.convergenceWarning = nextRound >= Self.reviewLoopWarningRound
@@ -294,7 +293,7 @@ extension BoardFeature {
       pullRequestURLs: loop.pullRequestURLs,
       headSHA: headSHA,
       round: nextRound,
-      maximumRounds: loop.maximumRounds,
+      maximumRounds: effectiveMaximumRounds,
       previousSummary: loop.lastSummary,
       previousFindings: loop.lastFindings,
       implementerNotes: loop.lastAgentMessage
@@ -655,13 +654,16 @@ extension BoardFeature {
       return .none
 
     case .blocked:
-      return escalateReviewLoop(
-        state: &state,
-        sessionID: session.id,
-        reason: report.summary.isEmpty
-          ? "The reviewer found an architectural or scope blocker."
-          : report.summary
-      )
+      // Route blocked reviews straight to the primary chat so the agent checks
+      // the findings against the code, lays out options with a recommendation,
+      // and waits for the user's answer. The next pushed commit continues the
+      // loop automatically — no floating decision popup needed.
+      updateReviewLoop(state: &state, sessionID: session.id) { updated in
+        updated.phase = .fixing
+        updated.pausedDuringFix = false
+        updated.escalationReason = nil
+      }
+      return sendFixPrompt(state: &state, session: session, loop: loop, report: report)
 
     case .changes:
       guard loop.round < loop.maximumRounds else {
@@ -724,7 +726,8 @@ extension BoardFeature {
   /// The reviewer answered the implementer. Its reply uses the same handoff
   /// block: `pass` withdraws every finding and the loop passes; `changes`
   /// carries the answer and the findings that still stand back to the
-  /// implementer in the same round; `blocked` parks for the user.
+  /// implementer in the same round; `blocked` routes directly to the
+  /// implementer chat so it can lay out options and wait for the user's answer.
   private func reduceReviewerReplied(
     state: inout State,
     session: AgentSession,
@@ -758,13 +761,16 @@ extension BoardFeature {
       return .none
 
     case .blocked:
-      return escalateReviewLoop(
-        state: &state,
-        sessionID: session.id,
-        reason: report.summary.isEmpty
-          ? "The reviewer found an architectural or scope blocker."
-          : report.summary
-      )
+      // Route blocked reviews straight to the primary chat so the agent checks
+      // the findings against the code, lays out options with a recommendation,
+      // and waits for the user's answer. The next pushed commit continues the
+      // loop automatically — no floating decision popup needed.
+      updateReviewLoop(state: &state, sessionID: session.id) { updated in
+        updated.phase = .fixing
+        updated.pausedDuringFix = false
+        updated.escalationReason = nil
+      }
+      return sendFixPrompt(state: &state, session: session, loop: loop, report: report)
 
     case .changes:
       updateReviewLoop(state: &state, sessionID: session.id) { updated in
@@ -933,9 +939,6 @@ extension BoardFeature {
   /// The larger of the two continue grants offered at a decision point.
   nonisolated static let reviewLoopMultiRoundGrant = 3
   nonisolated static let reviewLoopWarningRound = 3
-  /// Implementation turns in a row without a new pushed commit before a fix
-  /// round parks for the user.
-  nonisolated static let reviewLoopCommitlessTurnLimit = 3
   nonisolated static let maximumStoredReviewReportLength = 12_000
 
   nonisolated static func actionablePullRequestURL(
@@ -1105,16 +1108,16 @@ extension BoardFeature {
     }.joined(separator: "\n")
     if report.verdict == .blocked {
       // A blocked verdict asks the user for a decision. The agent's job is to
-      // lay out the options once and wait, not to refuse on every re-send.
+      // lay out the options once in chat and wait for the user's answer, not
+      // to change code prematurely.
+      let findingsBlock = findings.isEmpty ? "" : "\nFindings:\n\(findings)"
       return """
         Review round \(round) for \(pullRequests) is blocked at \(report.reviewedSHA): the reviewer says the
         architecture or scope needs a decision from the user. Check each finding against the code. Then give the user
         a short list of options with your recommendation, and wait for the answer. Do not change code before the user
         decides. After the decision, implement it, add or update tests, then commit and push the result.
 
-        Reviewer summary: \(report.summary)
-        Findings:
-        \(findings)
+        Reviewer summary: \(report.summary)\(findingsBlock)
         """
     }
     return """
@@ -1151,7 +1154,8 @@ extension BoardFeature {
       ? "(no stored findings)"
       : previousFindings.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
     return """
-      The implementation agent replied to your round \(round) findings for \(pullRequests) instead of committing.
+      The implementation agent replied to your round \(round) findings for \(pullRequests) instead of committing,
+      and the user asked you to weigh in.
       Answer it as the reviewer. Do not edit files, commit, push, or start a new review pass. Read the code only where
       the reply makes you doubt a finding.
 
@@ -1161,8 +1165,11 @@ extension BoardFeature {
       The agent's reply:
       \(agentMessage)
 
+      If the agent proposed options or asked which approach to take, pick the option you prefer and explain briefly why
+      — the user is asking for your recommendation so the agent can proceed directly.
       For each finding, decide: it stands (say why, concretely), it is withdrawn, or it changes (state the new
-      finding). Answer every question the agent asked. Keep it short; the agent reads this and continues the round.
+      finding). Answer every question the agent asked. Keep it short; your answer goes straight back to the agent so
+      it can implement and continue the round.
 
       Your FINAL message must be this exact Markdown structure, including both boundary markers:
 
@@ -1172,15 +1179,16 @@ extension BoardFeature {
 
       ## Summary
 
-      Your answer to the agent.
+      Your answer to the agent (including your chosen option, if options were proposed).
 
       ## Findings
 
       1. [P1] Each finding that still stands or changed, keeping its PR prefix and P0/P1/P2 tag.
       SUPACOOL_REVIEW_RESULT_END
 
-      Use pass when every finding is withdrawn (write `1. No findings.`), changes when at least one finding still
-      needs a fix, and blocked when the disagreement needs a decision from the user.
+      Use pass when every finding is withdrawn (write `1. No findings.`), changes when the agent should proceed with
+      your preferred option or remaining findings, and blocked only when a product or business tradeoff truly cannot
+      be decided without the user.
       Do not put anything after SUPACOOL_REVIEW_RESULT_END.
       """
   }
@@ -1195,8 +1203,9 @@ extension BoardFeature {
     }.joined(separator: "\n")
     return """
       The reviewer answered your reply in review round \(round) for \(pullRequests). Round \(round) is still open.
-      Address the findings that still stand below. Keep the fix within the ticket's intended scope, add or update
-      tests, then commit and push the result. If you still disagree or a decision is needed, say so clearly and stop.
+      Follow the reviewer's chosen option (if you proposed options) and address every finding that still stands below.
+      Keep the fix within the ticket's intended scope, add or update tests, then commit and push the result.
+      If you still disagree or a product decision is truly needed from the user, say so clearly and stop.
 
       Reviewer's answer: \(report.summary)
       Findings that stand:

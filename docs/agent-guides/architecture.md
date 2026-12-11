@@ -50,9 +50,12 @@ SessionTerminal (Codable, embedded in AgentSession.terminals)
 `ReviewLoopState` is durable coordination metadata, not a general workflow graph. Its reviewer is an ordinary
 Codex `SessionTerminal`; the state records the reviewer terminal id, phase, round ceiling, expected/reviewed commit
 SHAs, convergence warning, and last structured result. `BoardFeature+ReviewLoop` owns the fixed
-`review → fix → new commit → re-review` transition sequence. A Stop hook is the only authoritative turn boundary,
-and any ambiguity moves the loop to `needsDecision` rather than dispatching another prompt. Resolving a
-`needsDecision` with "continue" is not always a review round: `ReviewLoopState.pendingFixReport` decides who wakes
+`review → fix → new commit → re-review` transition sequence. A Stop hook is the only authoritative turn boundary.
+`blocked` verdicts route directly to the primary chat (phase `fixing`, asking the agent to present options and wait
+for the user's answer without changing code), and quiet/commitless fix turns stay in `fixing` so multi-turn chat
+discussions continue automatically once a new commit is pushed. Only loop-mechanic stops (round limit, stale/invalid
+reviewer output, unresolved PR head, missing terminal, completed diagnosis) move the loop to `needsDecision`. Resolving
+a `needsDecision` with "continue" is not always a review round: `ReviewLoopState.pendingFixReport` decides who wakes
 up. Any parked report that still holds findings — `blocked` as well as `changes` — goes to the implementer, because
 a verdict parked for a human is still work once the human says go. Only an empty decision re-runs the reviewer, and
 that path resolves the workspace head first: a re-review of the commit already in `lastReviewedSHA` can only
