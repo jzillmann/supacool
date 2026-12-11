@@ -298,15 +298,23 @@ extension BoardFeature {
       previousFindings: loop.lastFindings,
       implementerNotes: loop.lastAgentMessage
     )
-    return .run { _ in
-      await terminalClient.send(
-        .sendPrompt(
-          worktreeID: session.worktreeID,
-          tabID: TerminalTabID(rawValue: reviewerTerminalID),
-          text: prompt
+    let postNotes = postCommentToPullRequests(
+      loop: loop,
+      title: "Implementer's notes for review round \(nextRound) (`\(headSHA)`)",
+      body: loop.lastAgentMessage
+    )
+    return .merge(
+      postNotes,
+      .run { _ in
+        await terminalClient.send(
+          .sendPrompt(
+            worktreeID: session.worktreeID,
+            tabID: TerminalTabID(rawValue: reviewerTerminalID),
+            text: prompt
+          )
         )
-      )
-    }
+      }
+    )
   }
 
   /// Opens the session full screen with the terminal the decision is about
@@ -490,15 +498,23 @@ extension BoardFeature {
       previousFindings: loop.lastFindings,
       implementerNotes: loop.lastAgentMessage
     )
-    return .run { _ in
-      await terminalClient.send(
-        .sendPrompt(
-          worktreeID: session.worktreeID,
-          tabID: TerminalTabID(rawValue: reviewerID),
-          text: prompt
+    let postNotes = postCommentToPullRequests(
+      loop: loop,
+      title: "Implementer's notes for review round \(nextRound) (`\(resolvedHead)`)",
+      body: loop.lastAgentMessage
+    )
+    return .merge(
+      postNotes,
+      .run { _ in
+        await terminalClient.send(
+          .sendPrompt(
+            worktreeID: session.worktreeID,
+            tabID: TerminalTabID(rawValue: reviewerID),
+            text: prompt
+          )
         )
-      )
-    }
+      }
+    )
   }
 
   /// "Continue round": the loop parked because the implementation agent's
@@ -645,6 +661,21 @@ extension BoardFeature {
       updated.convergenceWarning = warning
     }
 
+    let postReview = postReviewToPullRequests(
+      loop: loop,
+      revision: loop.expectedReviewSHA ?? report.reviewedSHA,
+      title: "Review round \(loop.round) of \(loop.maximumRounds)",
+      report: report
+    )
+    return .merge(postReview, reduceReviewVerdict(state: &state, session: session, loop: loop, report: report))
+  }
+
+  private func reduceReviewVerdict(
+    state: inout State,
+    session: AgentSession,
+    loop: ReviewLoopState,
+    report: ReviewLoopReport
+  ) -> Effect<Action> {
     switch report.verdict {
     case .pass:
       updateReviewLoop(state: &state, sessionID: session.id) { updated in
@@ -712,15 +743,23 @@ extension BoardFeature {
       previousFindings: loop.lastFindings,
       agentMessage: agentMessage
     )
-    return .run { _ in
-      await terminalClient.send(
-        .sendPrompt(
-          worktreeID: session.worktreeID,
-          tabID: TerminalTabID(rawValue: reviewerID),
-          text: prompt
+    let postReply = postCommentToPullRequests(
+      loop: loop,
+      title: "Implementer's reply to review round \(loop.round)",
+      body: agentMessage
+    )
+    return .merge(
+      postReply,
+      .run { _ in
+        await terminalClient.send(
+          .sendPrompt(
+            worktreeID: session.worktreeID,
+            tabID: TerminalTabID(rawValue: reviewerID),
+            text: prompt
+          )
         )
-      )
-    }
+      }
+    )
   }
 
   /// The reviewer answered the implementer. Its reply uses the same handoff
@@ -751,7 +790,21 @@ extension BoardFeature {
       updated.lastFindingsFingerprint = Self.findingsFingerprint(report.findings)
       updated.lastAgentMessage = nil
     }
+    let postReview = postReviewToPullRequests(
+      loop: loop,
+      revision: loop.lastReviewedSHA,
+      title: "Reviewer's answer, round \(loop.round)",
+      report: report
+    )
+    return .merge(postReview, reduceReviewerReplyVerdict(state: &state, session: session, loop: loop, report: report))
+  }
 
+  private func reduceReviewerReplyVerdict(
+    state: inout State,
+    session: AgentSession,
+    loop: ReviewLoopState,
+    report: ReviewLoopReport
+  ) -> Effect<Action> {
     switch report.verdict {
     case .pass:
       updateReviewLoop(state: &state, sessionID: session.id) { updated in
@@ -959,6 +1012,86 @@ extension BoardFeature {
       guard case .pullRequest(let owner, let repo, let number, _, _) = reference else { return nil }
       return "https://github.com/\(owner)/\(repo)/pull/\(number)"
     }
+  }
+
+  // MARK: - Mirroring the loop onto the PRs
+
+  /// Submits the reviewer's verdict as a GitHub review on every PR, pinned to
+  /// the commit it reviewed, so the PR carries the reviewer/implementer
+  /// conversation. Fire-and-forget: a failed post never stalls the loop.
+  func postReviewToPullRequests(
+    loop: ReviewLoopState,
+    revision: String?,
+    title: String,
+    report: ReviewLoopReport
+  ) -> Effect<Action> {
+    let pullRequests = loop.pullRequestURLs.compactMap { ParsedPullRequestURL.firstMatch(in: $0) }
+    guard !pullRequests.isEmpty else { return .none }
+    let shas = Self.fullCommitSHAs(in: revision ?? "")
+    guard shas.count == pullRequests.count else {
+      reviewLoopLogger.warning("Not posting the review: \(shas.count) commits for \(pullRequests.count) PRs")
+      return .none
+    }
+    let event = report.verdict == .pass ? "APPROVE" : "REQUEST_CHANGES"
+    let body = Self.pullRequestReviewBody(title: title, report: report)
+    return .run { [supacoolGithubPR] _ in
+      for (pullRequest, sha) in zip(pullRequests, shas) {
+        do {
+          try await supacoolGithubPR.postReview(
+            pullRequest.owner, pullRequest.repo, pullRequest.number, sha, event, body)
+        } catch {
+          // GitHub refuses APPROVE / REQUEST_CHANGES on your own PR; keep the record as a comment.
+          do {
+            try await supacoolGithubPR.postReview(
+              pullRequest.owner, pullRequest.repo, pullRequest.number, sha, "COMMENT", body)
+          } catch {
+            reviewLoopLogger.warning(
+              "Could not post the review to \(pullRequest.dedupeKey): \(error.localizedDescription)")
+          }
+        }
+      }
+    }
+  }
+
+  /// Posts an implementer message to every PR of the loop as a conversation comment.
+  func postCommentToPullRequests(loop: ReviewLoopState, title: String, body: String?) -> Effect<Action> {
+    let message = body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let pullRequests = loop.pullRequestURLs.compactMap { ParsedPullRequestURL.firstMatch(in: $0) }
+    guard !message.isEmpty, !pullRequests.isEmpty else { return .none }
+    let comment = Self.capped("**\(title)**\n\n\(message)", limit: Self.maximumPullRequestCommentLength)
+    return .run { [supacoolGithubPR] _ in
+      for pullRequest in pullRequests {
+        do {
+          try await supacoolGithubPR.postComment(pullRequest.owner, pullRequest.repo, pullRequest.number, comment)
+        } catch {
+          reviewLoopLogger.warning(
+            "Could not post a comment to \(pullRequest.dedupeKey): \(error.localizedDescription)")
+        }
+      }
+    }
+  }
+
+  /// GitHub rejects bodies over 65,536 characters.
+  nonisolated static let maximumPullRequestCommentLength = 60_000
+
+  nonisolated static func pullRequestReviewBody(title: String, report: ReviewLoopReport) -> String {
+    let findings = report.findings.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+    let body = """
+      **\(title): \(report.verdict.rawValue)**
+
+      \(report.summary)
+
+      \(findings.isEmpty ? "No findings." : findings)
+      """
+    return capped(body, limit: maximumPullRequestCommentLength)
+  }
+
+  /// Full 40-character SHAs in the order they appear: one per PR, in PR order.
+  nonisolated static func fullCommitSHAs(in revision: String) -> [String] {
+    revision.lowercased()
+      .split(whereSeparator: { !$0.isHexDigit })
+      .filter { $0.count == 40 }
+      .map(String.init)
   }
 
   nonisolated static func initialReviewerPrompt(

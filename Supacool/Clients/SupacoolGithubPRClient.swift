@@ -14,6 +14,20 @@ struct SupacoolGithubPRClient: Sendable {
   /// review loop asks for this commit: it is what a reviewer reading the PR
   /// sees, whichever worktree the commits were pushed from.
   var fetchHead: @Sendable (_ owner: String, _ repo: String, _ number: Int) async throws -> SupacoolPRHead
+  /// Submits a PR review pinned to `commitID`. `event` is APPROVE, REQUEST_CHANGES or COMMENT.
+  var postReview:
+    @Sendable (
+      _ owner: String, _ repo: String, _ number: Int, _ commitID: String, _ event: String, _ body: String
+    ) async throws -> Void = { _, _, _, _, _, _ in
+      struct UnimplementedPostReview: Error {}
+      throw UnimplementedPostReview()
+    }
+  /// Adds a plain conversation comment to the PR.
+  var postComment: @Sendable (_ owner: String, _ repo: String, _ number: Int, _ body: String) async throws -> Void = {
+    _, _, _, _ in
+    struct UnimplementedPostComment: Error {}
+    throw UnimplementedPostComment()
+  }
 }
 
 nonisolated struct SupacoolPRHead: Equatable, Sendable {
@@ -60,6 +74,23 @@ extension SupacoolGithubPRClient: DependencyKey {
           ]
         )
         return try decodeHead(stdout: stdout)
+      },
+      postReview: { owner, repo, number, commitID, event, body in
+        _ = try await runGh(
+          shell: shell,
+          arguments: [
+            "api", "repos/\(owner)/\(repo)/pulls/\(number)/reviews",
+            "-f", "commit_id=\(commitID)",
+            "-f", "event=\(event)",
+            "-f", "body=\(body)",
+          ]
+        )
+      },
+      postComment: { owner, repo, number, body in
+        _ = try await runGh(
+          shell: shell,
+          arguments: ["api", "repos/\(owner)/\(repo)/issues/\(number)/comments", "-f", "body=\(body)"]
+        )
       }
     )
   }

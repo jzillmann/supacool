@@ -1563,6 +1563,41 @@ extension BoardFeatureTests {
     #expect(commands.value.isEmpty)
   }
 
+  // The verdict lands on the PR as a review pinned to the reviewed commit; when
+  // GitHub refuses APPROVE (own PR), the record falls back to a COMMENT.
+  @Test(.dependencies) func reviewerVerdictIsPostedToThePullRequest() async throws {
+    let reviewerID = UUID()
+    let sha = String(repeating: "a", count: 40)
+    let session = reviewLoopSession(
+      loop: ReviewLoopState(
+        reviewerTerminalID: reviewerID,
+        pullRequestURL: "https://github.com/acme/widgets/pull/42",
+        expectedReviewSHA: sha
+      )
+    )
+    let posts = LockIsolated<[String]>([])
+    let store = reviewLoopStore(session: session)
+    store.dependencies.supacoolGithubPR.postReview = { owner, repo, number, commitID, event, body in
+      posts.withValue { $0.append("\(owner)/\(repo)#\(number) \(commitID) \(event) \(body.contains("Looks good."))") }
+      struct OwnPullRequest: Error {}
+      if event == "APPROVE" { throw OwnPullRequest() }
+    }
+
+    await store.send(
+      .reviewLoopAgentTurnEnded(
+        worktreeID: session.worktreeID,
+        tabID: reviewerID,
+        surfaceID: reviewerID,
+        agent: "codex",
+        message: reviewReport(verdict: "pass", sha: sha, summary: "Looks good.")
+      )
+    )
+    await store.finish()
+
+    #expect(store.state.sessions.first?.reviewLoop?.phase == .passed)
+    #expect(posts.value == ["acme/widgets#42 \(sha) APPROVE true", "acme/widgets#42 \(sha) COMMENT true"])
+  }
+
   @Test func pullRequestHeadDecodesFromGhJSON() throws {
     let head = try decodeHead(stdout: #"{"headRefName":"tra-511-fix","headRefOid":"783202409abc"}"#)
     #expect(head == SupacoolPRHead(headRefName: "tra-511-fix", headRefOid: "783202409abc"))
