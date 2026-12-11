@@ -244,21 +244,29 @@ struct SessionSpawnerTests {
       $0.gitClient.fetchRemote = { remote, _ in
         events.withValue { $0.append("fetch:\(remote)") }
       }
-      $0.gitClient.createWorktree = { name, repoRoot, _, _, _, baseRef in
+      $0.gitClient.createWorktreeStream = { name, repoRoot, _, _, _, baseRef in
         events.withValue { $0.append("createWorktree:\(name):\(baseRef)") }
-        return Worktree(
-          id: "\(repoRoot.path)/worktrees/\(name)",
+        return Self.worktreeStream(
           name: name,
-          detail: "",
-          workingDirectory: URL(fileURLWithPath: "\(repoRoot.path)/worktrees/\(name)"),
-          repositoryRootURL: repoRoot,
+          repoRoot: repoRoot,
+          lines: ["devlock: waiting for another build to finish (30s)…", "  "]
         )
       }
       $0.terminalClient.send = { _ in }
     } operation: {
-      _ = try await SessionSpawner.spawnLocal(request)
+      _ = try await SessionSpawner.spawnLocal(request) { line in
+        events.withValue { $0.append("progress:\(line)") }
+      }
     }
-    #expect(events.value == ["fetch:origin", "createWorktree:feat/x:origin/main"])
+    #expect(
+      events.value == [
+        "progress:Fetching origin…",
+        "fetch:origin",
+        "progress:Creating worktree…",
+        "createWorktree:feat/x:origin/main",
+        "progress:devlock: waiting for another build to finish (30s)…",
+      ]
+    )
   }
 
   @Test(.dependencies) func newBranchSkipsFetchWhenDisabled() async throws {
@@ -274,14 +282,8 @@ struct SessionSpawnerTests {
       $0.gitClient.fetchRemote = { _, _ in
         fetchCalls.withValue { $0 += 1 }
       }
-      $0.gitClient.createWorktree = { name, repoRoot, _, _, _, _ in
-        Worktree(
-          id: "\(repoRoot.path)/worktrees/\(name)",
-          name: name,
-          detail: "",
-          workingDirectory: URL(fileURLWithPath: "\(repoRoot.path)/worktrees/\(name)"),
-          repositoryRootURL: repoRoot,
-        )
+      $0.gitClient.createWorktreeStream = { name, repoRoot, _, _, _, _ in
+        Self.worktreeStream(name: name, repoRoot: repoRoot)
       }
       $0.terminalClient.send = { _ in }
     } operation: {
@@ -302,15 +304,9 @@ struct SessionSpawnerTests {
       $0.gitClient.automaticWorktreeBaseRef = { _ in "origin/main" }
       $0.gitClient.remoteNames = { _ in ["origin"] }
       $0.gitClient.fetchRemote = { _, _ in throw FetchFailure() }
-      $0.gitClient.createWorktree = { name, repoRoot, _, _, _, _ in
+      $0.gitClient.createWorktreeStream = { name, repoRoot, _, _, _, _ in
         createWorktreeRan.withValue { $0 = true }
-        return Worktree(
-          id: "\(repoRoot.path)/worktrees/\(name)",
-          name: name,
-          detail: "",
-          workingDirectory: URL(fileURLWithPath: "\(repoRoot.path)/worktrees/\(name)"),
-          repositoryRootURL: repoRoot,
-        )
+        return Self.worktreeStream(name: name, repoRoot: repoRoot)
       }
       $0.terminalClient.send = { _ in }
     } operation: {
@@ -594,5 +590,31 @@ struct SessionSpawnerTests {
       suggestedDisplayName: nil,
       removeBackingWorktreeOnDelete: false
     )
+  }
+
+  /// A `createWorktreeStream` stand-in: yields `lines` as stderr output, then
+  /// the finished worktree under `<repoRoot>/worktrees/<name>`.
+  nonisolated private static func worktreeStream(
+    name: String,
+    repoRoot: URL,
+    lines: [String] = []
+  ) -> AsyncThrowingStream<GitWorktreeCreateEvent, Error> {
+    AsyncThrowingStream { continuation in
+      for line in lines {
+        continuation.yield(.outputLine(ShellStreamLine(source: .stderr, text: line)))
+      }
+      continuation.yield(
+        .finished(
+          Worktree(
+            id: "\(repoRoot.path)/worktrees/\(name)",
+            name: name,
+            detail: "",
+            workingDirectory: URL(fileURLWithPath: "\(repoRoot.path)/worktrees/\(name)"),
+            repositoryRootURL: repoRoot,
+          )
+        )
+      )
+      continuation.finish()
+    }
   }
 }

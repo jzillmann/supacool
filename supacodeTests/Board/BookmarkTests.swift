@@ -234,12 +234,14 @@ struct BookmarkTests {
       worktreeMode: .repoRoot
     )
     let repo = Self.sampleRepository(id: bookmark.repositoryID)
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
     let placeholder = TrayCard(
       id: sessionID,
       kind: .sessionCreating(
         sessionID: sessionID,
         displayName: AgentSession.deriveDisplayName(from: bookmark.prompt, fallbackID: sessionID)
-      )
+      ),
+      startedAt: now
     )
     let store = TestStore(
       initialState: {
@@ -251,6 +253,7 @@ struct BookmarkTests {
       BoardFeature()
     } withDependencies: {
       $0.uuid = .constant(sessionID)
+      $0.date = .constant(now)
       $0.repoSync = RepoSyncClient(syncIfSafe: { _ in .skippedDirtyTree })
       $0.terminalClient.send = { _ in }
     }

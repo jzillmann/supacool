@@ -4469,6 +4469,27 @@ struct BoardFeatureTests {
     await store.receive(\.delegate.openSettingsRequested)
   }
 
+  @Test(.dependencies) func sessionSpawnProgressUpdatesOnlyTheStartingCard() async {
+    // Worktree-creation output lands on the "Starting session" card so a
+    // long hook wait shows its cause; other card kinds ignore it.
+    let sessionID = UUID()
+    let starting = TrayCard(
+      id: sessionID,
+      kind: .sessionCreating(sessionID: sessionID, displayName: "Fix main")
+    )
+    let failed = TrayCard(kind: .sessionSpawnFailed(displayName: "Old", message: "boom", draftSnapshot: nil))
+    var state = BoardFeature.State()
+    state.trayCards = [starting, failed]
+    let store = TestStore(initialState: state) {
+      BoardFeature()
+    }
+
+    await store.send(._sessionSpawnProgress(sessionID: sessionID, line: "devlock: waiting (30s)…")) {
+      $0.trayCards[id: sessionID]?.progress = "devlock: waiting (30s)…"
+    }
+    await store.send(._sessionSpawnProgress(sessionID: failed.id, line: "ignored"))
+  }
+
   @Test(.dependencies) func updateSessionBusyTrueClearsSessionCreatingCard() async {
     // The "Starting session" card auto-dismisses on the session's first
     // busy=true transition — that's the signal the PTY is live and the

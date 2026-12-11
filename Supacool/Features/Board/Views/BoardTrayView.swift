@@ -138,6 +138,9 @@ private struct TrayCardView: View {
             .foregroundStyle(.secondary)
             .lineLimit(2)
         }
+        if !group.isCollapsed, let startedAt = group.lead.startedAt {
+          spawnProgressLine(startedAt: startedAt, progress: group.lead.progress)
+        }
       }
       .multilineTextAlignment(.leading)
       .frame(maxWidth: 220, alignment: .leading)
@@ -208,6 +211,17 @@ private struct TrayCardView: View {
     .buttonStyle(.plain)
     .opacity(isHovering ? 1 : 0.7)
     .help(help)
+  }
+
+  /// "02:14 · devlock: waiting for another build to finish (2m0s)…" —
+  /// elapsed time plus the latest worktree-creation output line.
+  private func spawnProgressLine(startedAt: Date, progress: String?) -> some View {
+    let elapsed = Text(startedAt, style: .timer).monospacedDigit()
+    let line = progress.map { Text("\(elapsed) · \($0)") } ?? elapsed
+    return line
+      .font(.caption2)
+      .foregroundStyle(.tertiary)
+      .lineLimit(2)
   }
 
   @ViewBuilder

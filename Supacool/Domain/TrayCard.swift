@@ -8,10 +8,17 @@ import Foundation
 nonisolated struct TrayCard: Identifiable, Equatable, Sendable {
   let id: UUID
   var kind: TrayCardKind
+  /// Spawn cards only: when the spawn began, so the card can show how long
+  /// it has waited. A worktree hook can block for many minutes.
+  var startedAt: Date?
+  /// Spawn cards only: the latest line of worktree-creation output (for
+  /// example a hook waiting on a build lock), so a long wait shows its cause.
+  var progress: String?
 
-  init(id: UUID = UUID(), kind: TrayCardKind) {
+  init(id: UUID = UUID(), kind: TrayCardKind, startedAt: Date? = nil) {
     self.id = id
     self.kind = kind
+    self.startedAt = startedAt
   }
 }
 

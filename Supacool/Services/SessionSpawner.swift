@@ -40,9 +40,13 @@ enum SessionSpawner {
   /// Resolves or creates the backing worktree, spawns the terminal tab
   /// (with the agent command piped in), and returns the constructed
   /// `AgentSession`. Throws on git / terminal errors — caller converts
-  /// to a user-facing validation message.
+  /// to a user-facing validation message. `progress` receives the
+  /// worktree-creation phase and output lines, for the "Starting session" card.
   @MainActor
-  static func spawnLocal(_ request: LocalRequest) async throws -> AgentSession {
+  static func spawnLocal(
+    _ request: LocalRequest,
+    progress: @escaping @Sendable (String) async -> Void = { _ in }
+  ) async throws -> AgentSession {
     @Dependency(GitClientDependency.self) var gitClient
     @Dependency(RepoSyncClient.self) var repoSyncClient
 
@@ -53,7 +57,8 @@ enum SessionSpawner {
       pullRequestLookup: request.pullRequestLookup,
       agentRequested: request.agent != nil,
       gitClient: gitClient,
-      repoSyncClient: repoSyncClient
+      repoSyncClient: repoSyncClient,
+      progress: progress
     )
     return try await spawnInto(
       worktree: worktree,
@@ -206,7 +211,8 @@ enum SessionSpawner {
     pullRequestLookup: PullRequestLookupState,
     agentRequested: Bool,
     gitClient: GitClientDependency,
-    repoSyncClient: RepoSyncClient
+    repoSyncClient: RepoSyncClient,
+    progress: @escaping @Sendable (String) async -> Void
   ) async throws -> Worktree {
     switch selection {
     case .newBranch(let rawName):
@@ -214,7 +220,8 @@ enum SessionSpawner {
         rawName: rawName,
         repository: repository,
         fetchOriginBeforeCreation: fetchOriginBeforeCreation,
-        gitClient: gitClient
+        gitClient: gitClient,
+        progress: progress
       )
 
     case .existingBranch(let rawName):
@@ -223,7 +230,8 @@ enum SessionSpawner {
         repository: repository,
         fetchOriginBeforeCreation: fetchOriginBeforeCreation,
         pullRequestLookup: pullRequestLookup,
-        gitClient: gitClient
+        gitClient: gitClient,
+        progress: progress
       )
 
     case .existingWorktree(let id):
@@ -274,13 +282,15 @@ enum SessionSpawner {
     rawName: String,
     repository: Repository,
     fetchOriginBeforeCreation: Bool,
-    gitClient: GitClientDependency
+    gitClient: GitClientDependency,
+    progress: @escaping @Sendable (String) async -> Void
   ) async throws -> Worktree {
     let branchName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
     let baseRef = await gitClient.automaticWorktreeBaseRef(repository.rootURL) ?? "HEAD"
     if fetchOriginBeforeCreation {
       let remotes = (try? await gitClient.remoteNames(repository.rootURL)) ?? []
       if let matchedRemote = baseRef.supacoolMatchingRemote(from: remotes) {
+        await progress("Fetching \(matchedRemote)…")
         do {
           try await gitClient.fetchRemote(matchedRemote, repository.rootURL)
         } catch {
@@ -296,14 +306,30 @@ enum SessionSpawner {
       globalDefaultPath: nil,
       repositoryOverridePath: nil
     )
-    return try await gitClient.createWorktree(
+    await progress("Creating worktree…")
+    // Streamed, not `createWorktree`: repo hooks (post-checkout) can block for
+    // minutes, and their output is the only hint why.
+    var created: Worktree?
+    for try await event in gitClient.createWorktreeStream(
       branchName,
       repository.rootURL,
       baseDirectory,
       false,
       false,
       baseRef
-    )
+    ) {
+      switch event {
+      case .outputLine(let line):
+        let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { await progress(text) }
+      case .finished(let worktree):
+        created = worktree
+      }
+    }
+    guard let created else {
+      throw GitClientError.commandFailed(command: "wt sw \(branchName)", message: "Empty output")
+    }
+    return created
   }
 
   private static func createWorktreeForExistingBranch(
@@ -311,7 +337,8 @@ enum SessionSpawner {
     repository: Repository,
     fetchOriginBeforeCreation: Bool,
     pullRequestLookup: PullRequestLookupState,
-    gitClient: GitClientDependency
+    gitClient: GitClientDependency,
+    progress: @escaping @Sendable (String) async -> Void
   ) async throws -> Worktree {
     let branchName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
     // PR-armed create: the PR banner pinned this branch name, so we
@@ -326,6 +353,7 @@ enum SessionSpawner {
       ? ((try? await gitClient.remoteNames(repository.rootURL)) ?? [])
       : []
     if shouldFetchRemote, let firstRemote = remotes.first {
+      await progress("Fetching \(firstRemote)…")
       do {
         try await gitClient.fetchRemote(firstRemote, repository.rootURL)
       } catch {
@@ -403,6 +431,9 @@ enum SessionSpawner {
     ) {
       return adopted
     }
+    // shortcut: plain `git worktree add`, so no hook output reaches the card;
+    // stream it like the new-branch path if long waits show up here too.
+    await progress("Creating worktree…")
     return try await gitClient.createWorktreeForExistingBranch(
       branchName,
       repository.rootURL,

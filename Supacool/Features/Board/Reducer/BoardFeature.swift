@@ -879,6 +879,9 @@ struct BoardFeature {
     /// Internal: local spawn finished. Replaces the placeholder tray
     /// card and triggers the normal `createSession` flow.
     case _sessionSpawnCompleted(session: AgentSession)
+    /// Internal: a line of worktree-creation output for a spawn still in
+    /// flight. Shown on its "Starting session" card.
+    case _sessionSpawnProgress(sessionID: AgentSession.ID, line: String)
     /// Internal: local spawn failed. Converts the placeholder tray
     /// card into a red failure card. `draftSnapshot` carries the
     /// user's submitted values so tap-to-reopen can resurrect the
@@ -2253,14 +2256,17 @@ struct BoardFeature {
         )
         let placeholder = TrayCard(
           id: sessionID,
-          kind: .sessionCreating(sessionID: sessionID, displayName: placeholderDisplayName)
+          kind: .sessionCreating(sessionID: sessionID, displayName: placeholderDisplayName),
+          startedAt: date.now
         )
         state.trayCards.append(placeholder)
 
         let bookmarkID = bookmark.id
         return .run { send in
           do {
-            var session = try await SessionSpawner.spawnLocal(request)
+            var session = try await SessionSpawner.spawnLocal(request) { line in
+              await send(._sessionSpawnProgress(sessionID: sessionID, line: line))
+            }
             session.sourceBookmarkID = bookmarkID
             await send(._bookmarkSpawnCompleted(session: session))
           } catch {
@@ -2565,6 +2571,12 @@ struct BoardFeature {
       case ._sessionSpawnCompleted(let session):
         return reduceSessionSpawnCompleted(state: &state, session: session)
 
+      case ._sessionSpawnProgress(let sessionID, let line):
+        if case .sessionCreating = state.trayCards[id: sessionID]?.kind {
+          state.trayCards[id: sessionID]?.progress = line
+        }
+        return .none
+
       case ._sessionSpawnFailed(let sessionID, let message, let draftSnapshot):
         return reduceSessionSpawnFailed(
           state: &state,
@@ -2635,7 +2647,9 @@ struct BoardFeature {
             // checkout, not the branch ref. The whole point of the
             // delete-and-recreate path is keeping the branch around.
             _ = try await gitClient.removeWorktree(existing, false)
-            let session = try await SessionSpawner.spawnLocal(request)
+            let session = try await SessionSpawner.spawnLocal(request) { line in
+              await send(._sessionSpawnProgress(sessionID: request.sessionID, line: line))
+            }
             await send(._sessionSpawnCompleted(session: session))
           } catch {
             await send(
@@ -3859,12 +3873,15 @@ struct BoardFeature {
   ) -> Effect<Action> {
     let placeholder = TrayCard(
       id: request.sessionID,
-      kind: .sessionCreating(sessionID: request.sessionID, displayName: displayName)
+      kind: .sessionCreating(sessionID: request.sessionID, displayName: displayName),
+      startedAt: date.now
     )
     state.trayCards.append(placeholder)
     return .run { send in
       do {
-        let session = try await SessionSpawner.spawnLocal(request)
+        let session = try await SessionSpawner.spawnLocal(request) { line in
+          await send(._sessionSpawnProgress(sessionID: request.sessionID, line: line))
+        }
         await send(._sessionSpawnCompleted(session: session))
       } catch let conflict as NewTerminalError {
         if case .branchAlreadyCheckedOut(let branch, let existing) = conflict {
