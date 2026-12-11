@@ -2563,6 +2563,55 @@ struct BoardFeatureTests {
     #expect(message.contains("couldn't be recreated"))
   }
 
+  @Test func concurrentWorktreeRecreationsForOnePathShareOneRun() async {
+    // Double Resume during a slow recovery used to run git twice; the loser's
+    // `wt sw` hit the winner's half-made branch ("branch exists without worktree").
+    struct BranchGone: Error {}
+    let repoRoot = "/tmp/supacool-recreate-race-\(UUID().uuidString)"
+    let worktreeURL = URL(fileURLWithPath: "\(repoRoot)-wt/neoAsAsistent")
+    let repository = Repository(
+      id: repoRoot,
+      rootURL: URL(fileURLWithPath: repoRoot),
+      name: "Repo",
+      worktrees: []
+    )
+    let (entered, enteredContinuation) = AsyncStream<Void>.makeStream()
+    let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+    let createCalls = LockIsolated(0)
+    var gitClient = GitClientDependency.testValue
+    gitClient.createWorktreeForExistingBranch = { _, _, _ in throw BranchGone() }
+    gitClient.remoteNames = { _ in [] }
+    gitClient.automaticWorktreeBaseRef = { _ in "origin/main" }
+    gitClient.createWorktree = { name, root, base, _, _, _ in
+      createCalls.withValue { $0 += 1 }
+      enteredContinuation.yield()
+      for await _ in release { break }
+      return Worktree(
+        id: base.appending(path: name).path(percentEncoded: false),
+        name: name,
+        detail: "",
+        workingDirectory: base.appending(path: name),
+        repositoryRootURL: root
+      )
+    }
+    let client = gitClient
+
+    let first = Task {
+      await BoardFeature.recreateWorktreeIfMissing(at: worktreeURL, repository: repository, gitClient: client)
+    }
+    for await _ in entered { break }
+    let second = Task {
+      await BoardFeature.recreateWorktreeIfMissing(at: worktreeURL, repository: repository, gitClient: client)
+    }
+    await Task.megaYield()
+    releaseContinuation.yield()
+    releaseContinuation.finish()
+
+    #expect(await first.value == nil)
+    #expect(await second.value == nil)
+    #expect(createCalls.value == 1)
+  }
+
   @Test(.dependencies) func resumeRecreatesFreshCheckoutWhenBranchIsGone() async throws {
     // Branch was deleted and never lived on a remote (local scratch branch, or
     // its PR merged under a different name). The exact content is gone, but the

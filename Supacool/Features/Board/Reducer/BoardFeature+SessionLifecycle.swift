@@ -955,6 +955,18 @@ extension BoardFeature {
       standardized != repository.rootURL.standardizedFileURL,
       !FileManager.default.fileExists(atPath: standardized.path(percentEncoded: false))
     else { return nil }
+    // A slow step-2 fetch invites a second Resume (or Restore + Resume); two
+    // racing runs make the loser's `wt sw` see the winner's half-made branch.
+    return await WorktreeRecreationGate.shared.run(path: standardized.path(percentEncoded: false)) {
+      await performWorktreeRecreation(at: standardized, repository: repository, gitClient: gitClient)
+    }
+  }
+
+  private static func performWorktreeRecreation(
+    at standardized: URL,
+    repository: Repository,
+    gitClient: GitClientDependency
+  ) async -> String? {
     // Supacool lays worktrees out as `<baseDirectory>/<branch>`, so the branch
     // is the path's last component and re-adding it reconstructs the identical
     // path the captured session id was recorded under.
@@ -1009,5 +1021,21 @@ extension BoardFeature {
         + "(branch \"\(branchName)\" may be gone): \(error.localizedDescription). "
         + "Use Rerun to start fresh."
     }
+  }
+}
+
+/// Joins concurrent worktree recoveries for the same path onto one run, so
+/// every caller gets the first run's result instead of racing its git calls.
+actor WorktreeRecreationGate {
+  static let shared = WorktreeRecreationGate()
+  private var inFlight: [String: Task<String?, Never>] = [:]
+
+  func run(path: String, _ work: @escaping @Sendable () async -> String?) async -> String? {
+    if let running = inFlight[path] { return await running.value }
+    let task = Task { await work() }
+    inFlight[path] = task
+    let result = await task.value
+    inFlight[path] = nil
+    return result
   }
 }
